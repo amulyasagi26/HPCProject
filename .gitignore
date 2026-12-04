@@ -1,0 +1,10 @@
+# Generated CMake build directories
+/build/
+/cmake-build-*/
+
+# Local JetBrains project settings
+/.idea/
+/*.iml
+
+# macOS metadata
+.DS_Store
