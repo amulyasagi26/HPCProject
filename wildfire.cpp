@@ -1,4 +1,5 @@
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -71,7 +72,7 @@ bool parse_nonnegative_integer(std::string_view text, std::size_t& value) {
 
 int argument_error(std::string_view message) {
     std::cerr << "Error: " << message << '\n'
-              << "Usage: wildfire SIZE STEPS [--firebreak] [--show-grid]\n";
+              << "Usage: wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]\n";
     return EXIT_FAILURE;
 }
 
@@ -129,6 +130,7 @@ int main(int argc, char* argv[]) {
 
     bool firebreak = false;
     bool show_grid = false;
+    bool time = false;
     for (int argument = 3; argument < argc; ++argument) {
         const std::string_view flag = argv[argument];
         if (flag == "--firebreak") {
@@ -141,8 +143,13 @@ int main(int argc, char* argv[]) {
                 return argument_error("Duplicate --show-grid flag.");
             }
             show_grid = true;
+        } else if (flag == "--time") {
+            if (time) {
+                return argument_error("Duplicate --time flag.");
+            }
+            time = true;
         } else {
-            return argument_error("Unknown option; use --firebreak or --show-grid.");
+            return argument_error("Unknown option; use --firebreak, --show-grid, or --time.");
         }
     }
 
@@ -161,12 +168,20 @@ int main(int argc, char* argv[]) {
         std::vector<Cell> current = make_initial_grid(size, firebreak);
         std::vector<Cell> next(cell_count);
 
+        const auto start = time ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
         // Always perform exactly STEPS full traversals, even after extinction.
         for (std::size_t step = 0; step < steps; ++step) {
             advance_one_step(current, next, size);
             current.swap(next);
         }
+        const double elapsed_seconds = time
+            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+            : 0.0;
         print_result(current, size, steps, show_grid);
+        if (time) {
+            std::cout << "elapsed_seconds=" << elapsed_seconds << '\n';
+        }
     } catch (const std::bad_alloc&) {
         std::cerr << "Error: insufficient memory for the two grids.\n";
         return EXIT_FAILURE;
