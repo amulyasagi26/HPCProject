@@ -34,6 +34,9 @@ std::vector<Cell> make_initial_grid(std::size_t size, bool firebreak) {
 // Read only from current; every next cell is assigned before the grids swap.
 void advance_one_step(const std::vector<Cell>& current,
                       std::vector<Cell>& next, std::size_t size) {
+#ifdef WILDFIRE_USE_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (std::size_t row = 0; row < size; ++row) {
         for (std::size_t column = 0; column < size; ++column) {
             const std::size_t index = row * size + column;

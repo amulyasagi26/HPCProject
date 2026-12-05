@@ -1,6 +1,7 @@
 # Generated CMake build directories
 /build/
 /build-release/
+/results/
 /cmake-build-*/
 
 # Local JetBrains project settings

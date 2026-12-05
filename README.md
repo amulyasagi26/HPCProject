@@ -1,7 +1,8 @@
-# Serial wildfire simulation
+# Serial and CPU OpenMP wildfire simulation
 
-A deterministic, single-threaded C++17 simulation for CSC 746. It uses only the
-C++ standard library. Build it with a C++17 compiler and CMake 3.16 or newer.
+A deterministic C++17 simulation for CSC 746, with a serial reference executable
+and a CPU OpenMP executable. Build it with a C++17 compiler, OpenMP, and CMake
+3.16 or newer.
 
 ## Build and run
 
@@ -11,11 +12,14 @@ From the project directory:
 cmake -S . -B build
 cmake --build build
 ./build/wildfire 5 1 --show-grid
+./build/wildfire_omp 5 1 --show-grid
 ./build/wildfire 5 1 --firebreak --show-grid
 ./build/wildfire 512 100
 ```
 
-Usage: `wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]`
+Both executables use the same command line:
+
+`wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]`
 
 - `SIZE` is a positive decimal integer; the grid has `SIZE * SIZE` cells.
 - `STEPS` is a nonnegative decimal integer; zero prints the initialized state.
@@ -35,7 +39,13 @@ size. Available memory also limits the grid size; the simulation stores two
 one-byte-per-cell grids. Invalid input or a reported allocation failure produces
 an explanation on standard error and a nonzero exit status.
 
-## Serial performance measurements on Perlmutter
+`wildfire` is the serial baseline. `wildfire_omp` uses an OpenMP parallel row
+loop for each grid update. The implicit barrier completes the update before the
+grids are swapped. Both targets are built from the same source and use the same
+terrain, update rules, validation, output, and timed region. CMake links OpenMP
+only to `wildfire_omp`.
+
+## CPU performance measurements on Perlmutter
 
 Build an optimized executable with the compiler environment you intend to use:
 
@@ -44,43 +54,36 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release --verbose
 ```
 
-Run measurements inside a Perlmutter compute-node allocation obtained using
-your project's allocation and scheduling instructions. Run one serial process
-at a time, using the same compiler, build, and node configuration for all sizes.
-Do not use `--show-grid` for measurements. The following repeats each 100-step
-run five times and saves every raw time with its grid size and repetition:
+Run measurements inside a Perlmutter CPU compute-node allocation obtained using
+your project's allocation and scheduling instructions. Use the same compiler,
+build, and node configuration for every run. For example, after replacing
+`<project>` with the appropriate NERSC project:
 
 ```sh
-mkdir -p results
-for size in 512 1024 2048 4096; do
-    for repeat in 1 2 3 4 5; do
-        printf 'size=%s repeat=%s\n' "$size" "$repeat" >> results/serial-times.txt
-        ./build-release/wildfire "$size" 100 --time >> results/serial-times.txt
-    done
-done
+salloc --nodes 1 --constraint cpu --qos interactive --time 00:30:00 --account <project>
+srun --nodes 1 --ntasks 1 --cpus-per-task 16 --cpu-bind=cores \
+    ./scripts/benchmark_cpu.sh
 ```
 
-Save the raw times, not just averages, together with the compiler name/version,
-actual build flags, loaded modules, source revision, and node information
-(hostname, CPU model, and allocation details). For example, collect the following
-on the compute node and retain the verbose build log with the results:
+The script configures and rebuilds both Release executables, then runs 100 steps
+five times for sizes 512, 1024, 2048, and 4096. It measures the serial executable
+and `wildfire_omp` with 1, 2, 4, 8, and 16 threads. OpenMP runs use static row
+scheduling, bind threads to cores, and disable dynamic team sizing. Run the
+script itself through `srun` so its hostname and CPU details describe the compute
+node rather than a login node. Do not add `--show-grid` to performance runs.
 
-```sh
-cmake --build build-release --clean-first --verbose > results/build.log 2>&1
-cp build-release/CMakeCache.txt results/CMakeCache.txt
-git rev-parse HEAD > results/source-revision.txt
-module list > results/modules.txt 2>&1
-hostname > results/node.txt
-uname -a >> results/node.txt
-lscpu >> results/node.txt
-env | sort | sed -n '/^SLURM_/p' > results/allocation.txt
-```
+Each invocation creates a new directory under `results/`, named with its UTC
+timestamp, node, Slurm job ID, and process ID. It refuses to reuse an existing
+directory. Every program invocation has its own output file, and
+`raw-results.txt` contains the same labeled outputs in one file. The directory
+also contains the verbose Release build log, `CMakeCache.txt`, compiler version,
+loaded modules, Git revision and status, Slurm environment, and node/CPU details.
+The optional first and second script arguments select a build directory and
+results parent directory, respectively.
 
-Also run the compiler recorded as `CMAKE_CXX_COMPILER` in the cache with
-`--version` and save its output as `results/compiler.txt`; if it is a compiler
-wrapper, record the underlying compiler version too. Use a separate results
-directory for each measurement session to avoid mixing configurations. These
-times cover the serial update loop only, not initialization or total job runtime.
+Keep the complete new results directory. The reported times cover the update
+loop and grid swaps only, not initialization, counting, output, or total job
+runtime.
 
 ## States and rules
 
@@ -150,4 +153,29 @@ These commands must fail with an explanation:
 ./build/wildfire 2 1 --firebreak
 ./build/wildfire 5 2 --unknown
 ./build/wildfire 5 2 --time --time
+```
+
+Compare complete serial and OpenMP output without `--time` for small cases:
+
+```sh
+for arguments in \
+    "1 0 --show-grid" \
+    "1 2 --show-grid" \
+    "4 3 --show-grid" \
+    "5 2 --show-grid" \
+    "5 6 --firebreak --show-grid"; do
+    diff <(./build-release/wildfire $arguments) \
+         <(OMP_NUM_THREADS=4 ./build-release/wildfire_omp $arguments)
+done
+```
+
+For larger cases, compare summaries at several thread counts:
+
+```sh
+./build-release/wildfire 512 100 > /tmp/wildfire-serial.txt
+for threads in 1 2 4 8 16; do
+    OMP_NUM_THREADS=$threads ./build-release/wildfire_omp 512 100 \
+        > /tmp/wildfire-omp.txt
+    diff /tmp/wildfire-serial.txt /tmp/wildfire-omp.txt
+done
 ```
