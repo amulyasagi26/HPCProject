@@ -61,22 +61,32 @@ build, and node configuration for every run. For example, after replacing
 
 ```sh
 salloc --nodes 1 --constraint cpu --qos interactive --time 00:30:00 --account <project>
-srun --nodes 1 --ntasks 1 --cpus-per-task 16 --cpu-bind=cores \
+srun --nodes 1 --ntasks 1 --cpus-per-task 64 --cpu-bind=cores \
     ./scripts/benchmark_cpu.sh
 ```
 
 The script configures and rebuilds both Release executables, then runs 100 steps
 five times for sizes 512, 1024, 2048, and 4096. It measures the serial executable
-and `wildfire_omp` with 1, 2, 4, 8, and 16 threads. OpenMP runs use static row
-scheduling, bind threads to cores, and disable dynamic team sizing. Run the
-script itself through `srun` so its hostname and CPU details describe the compute
-node rather than a login node. Do not add `--show-grid` to performance runs.
+and `wildfire_omp` with 1, 2, 4, 8, 16, 32, and 64 threads. OpenMP runs use
+static row scheduling, bind threads to cores, and disable dynamic team sizing.
+The script checks that the Slurm step supplies at least 64 CPUs per task and
+stops before building or measuring if it would oversubscribe the allocation.
+Run the script itself through `srun` so its hostname and CPU details describe
+the compute node rather than a login node. Do not add `--show-grid` to
+performance runs.
+
+Before timing, the script compares complete serial and 64-thread OpenMP grids
+for a 5 by 5 open-grid case and a 5 by 5 firebreak case. These checks do not use
+`--time`. Their full outputs and diffs are retained under `correctness/`.
 
 Each invocation creates a new directory under `results/`, named with its UTC
 timestamp, node, Slurm job ID, and process ID. It refuses to reuse an existing
-directory. Every program invocation has its own output file, and
-`raw-results.txt` contains the same labeled outputs in one file. The directory
-also contains the verbose Release build log, `CMakeCache.txt`, compiler version,
+directory. All 160 timed program invocations have separate output files, and
+`raw-results.txt` contains the same labeled outputs in one file. `timings.csv`
+retains every elapsed time in tabular form. `averages.csv` reports the arithmetic
+mean for every executable, size, and thread-count configuration, plus speedup
+computed against the serial average for the same grid size. The directory also
+contains the verbose Release build log, `CMakeCache.txt`, compiler version,
 loaded modules, Git revision and status, Slurm environment, and node/CPU details.
 The optional first and second script arguments select a build directory and
 results parent directory, respectively.
@@ -173,7 +183,7 @@ For larger cases, compare summaries at several thread counts:
 
 ```sh
 ./build-release/wildfire 512 100 > /tmp/wildfire-serial.txt
-for threads in 1 2 4 8 16; do
+for threads in 1 2 4 8 16 32 64; do
     OMP_NUM_THREADS=$threads ./build-release/wildfire_omp 512 100 \
         > /tmp/wildfire-omp.txt
     diff /tmp/wildfire-serial.txt /tmp/wildfire-omp.txt

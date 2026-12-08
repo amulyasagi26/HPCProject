@@ -2,6 +2,39 @@
 
 set -euo pipefail
 
+required_cpus=64
+grid_sizes=(512 1024 2048 4096)
+thread_counts=(1 2 4 8 16 32 64)
+repetitions=5
+steps=100
+
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    allocated_cpus=${SLURM_CPUS_PER_TASK:-}
+    if [[ ! "${allocated_cpus}" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' \
+            'Error: SLURM_CPUS_PER_TASK is not set to a CPU count.' \
+            'Run the script through srun with --cpus-per-task 64.' >&2
+        exit 1
+    fi
+    if (( allocated_cpus < required_cpus )); then
+        printf 'Error: this benchmark requires at least %d CPUs per task; the Slurm step provides %d.\n' \
+            "${required_cpus}" "${allocated_cpus}" >&2
+        exit 1
+    fi
+else
+    if command -v nproc >/dev/null 2>&1; then
+        allocated_cpus=$(nproc)
+    else
+        allocated_cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+    fi
+    if [[ ! "${allocated_cpus}" =~ ^[0-9]+$ ]] || \
+       (( allocated_cpus < required_cpus )); then
+        printf 'Error: this benchmark requires at least %d available CPUs and will not oversubscribe them.\n' \
+            "${required_cpus}" >&2
+        exit 1
+    fi
+fi
+
 script_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source_directory=$(cd -- "${script_directory}/.." && pwd)
 build_directory=${1:-"${source_directory}/build-release"}
@@ -73,7 +106,48 @@ fi
 raw_results="${results_directory}/raw-results.txt"
 printf 'source_revision=%s\n' "$(git -C "${source_directory}" rev-parse HEAD)" \
     > "${raw_results}"
-printf 'steps=100 repeats=5\n' >> "${raw_results}"
+printf 'steps=%s repeats=%s thread_counts=%s\n' \
+    "${steps}" "${repetitions}" "${thread_counts[*]}" >> "${raw_results}"
+
+run_openmp() {
+    local thread_count=$1
+    shift
+    OMP_NUM_THREADS="${thread_count}" \
+    OMP_DYNAMIC=false \
+    OMP_PROC_BIND=close \
+    OMP_PLACES=cores \
+        "${openmp_executable}" "$@"
+}
+
+correctness_directory="${results_directory}/correctness"
+mkdir -- "${correctness_directory}"
+correctness_log="${correctness_directory}/checks.txt"
+
+check_grid() {
+    local case_name=$1
+    shift
+    local serial_output="${correctness_directory}/${case_name}-serial.txt"
+    local openmp_output="${correctness_directory}/${case_name}-openmp.txt"
+    local difference="${correctness_directory}/${case_name}.diff"
+
+    "${serial_executable}" "$@" --show-grid > "${serial_output}"
+    run_openmp "${required_cpus}" "$@" --show-grid > "${openmp_output}"
+    if ! diff -u "${serial_output}" "${openmp_output}" > "${difference}"; then
+        printf 'Error: serial and OpenMP grids differ for correctness case %s.\n' \
+            "${case_name}" >&2
+        cat -- "${difference}" >&2
+        exit 1
+    fi
+    printf 'PASS case=%s arguments=%s --show-grid openmp_threads=%d\n' \
+        "${case_name}" "$*" "${required_cpus}" >> "${correctness_log}"
+}
+
+# Correctness checks are deliberately outside the timed benchmark runs.
+check_grid open-grid 5 2
+check_grid firebreak 5 6 --firebreak
+
+timings_csv="${results_directory}/timings.csv"
+printf 'executable,size,steps,threads,repeat,elapsed_seconds\n' > "${timings_csv}"
 
 run_case() {
     local executable_name=$1
@@ -82,32 +156,81 @@ run_case() {
     local grid_size=$4
     local repetition=$5
     local output_file
+    local elapsed_seconds
 
     output_file=$(printf '%s-size%s-threads%s-repeat%s.txt' \
         "${executable_name}" "${grid_size}" "${thread_count}" "${repetition}")
     {
-        printf 'executable=%s size=%s steps=100 threads=%s repeat=%s\n' \
-            "${executable_name}" "${grid_size}" "${thread_count}" "${repetition}"
+        printf 'executable=%s size=%s steps=%s threads=%s repeat=%s\n' \
+            "${executable_name}" "${grid_size}" "${steps}" \
+            "${thread_count}" "${repetition}"
         if [[ "${executable_name}" == wildfire_omp ]]; then
-            OMP_NUM_THREADS="${thread_count}" \
-            OMP_DYNAMIC=false \
-            OMP_PROC_BIND=close \
-            OMP_PLACES=cores \
-                "${executable_path}" "${grid_size}" 100 --time
+            run_openmp "${thread_count}" "${grid_size}" "${steps}" --time
         else
-            "${executable_path}" "${grid_size}" 100 --time
+            "${executable_path}" "${grid_size}" "${steps}" --time
         fi
     } > "${results_directory}/${output_file}" 2>&1
     cat -- "${results_directory}/${output_file}" >> "${raw_results}"
+
+    elapsed_seconds=$(sed -n 's/^elapsed_seconds=//p' \
+        "${results_directory}/${output_file}")
+    if [[ ! "${elapsed_seconds}" =~ ^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
+        printf 'Error: missing or invalid elapsed time in %s.\n' "${output_file}" >&2
+        exit 1
+    fi
+    printf '%s,%s,%s,%s,%s,%s\n' \
+        "${executable_name}" "${grid_size}" "${steps}" "${thread_count}" \
+        "${repetition}" "${elapsed_seconds}" >> "${timings_csv}"
 }
 
-for grid_size in 512 1024 2048 4096; do
-    for repetition in 1 2 3 4 5; do
+for grid_size in "${grid_sizes[@]}"; do
+    for (( repetition = 1; repetition <= repetitions; ++repetition )); do
         run_case wildfire "${serial_executable}" 1 "${grid_size}" "${repetition}"
-        for thread_count in 1 2 4 8 16; do
+        for thread_count in "${thread_counts[@]}"; do
             run_case wildfire_omp "${openmp_executable}" "${thread_count}" \
                 "${grid_size}" "${repetition}"
         done
+    done
+done
+
+average_for() {
+    local executable_name=$1
+    local grid_size=$2
+    local thread_count=$3
+
+    LC_ALL=C awk -F, \
+        -v executable="${executable_name}" \
+        -v size="${grid_size}" \
+        -v threads="${thread_count}" \
+        -v expected="${repetitions}" '
+            NR > 1 && $1 == executable && $2 == size && $4 == threads {
+                total += $6
+                count += 1
+            }
+            END {
+                if (count != expected) {
+                    exit 1
+                }
+                printf "%.9g", total / count
+            }
+        ' "${timings_csv}"
+}
+
+averages_csv="${results_directory}/averages.csv"
+printf 'executable,size,steps,threads,repetitions,average_seconds,speedup_vs_serial\n' \
+    > "${averages_csv}"
+for grid_size in "${grid_sizes[@]}"; do
+    serial_average=$(average_for wildfire "${grid_size}" 1)
+    printf 'wildfire,%s,%s,1,%s,%s,1\n' \
+        "${grid_size}" "${steps}" "${repetitions}" "${serial_average}" \
+        >> "${averages_csv}"
+    for thread_count in "${thread_counts[@]}"; do
+        openmp_average=$(average_for wildfire_omp "${grid_size}" "${thread_count}")
+        speedup=$(LC_ALL=C awk -v serial="${serial_average}" \
+            -v openmp="${openmp_average}" 'BEGIN { printf "%.9g", serial / openmp }')
+        printf 'wildfire_omp,%s,%s,%s,%s,%s,%s\n' \
+            "${grid_size}" "${steps}" "${thread_count}" "${repetitions}" \
+            "${openmp_average}" "${speedup}" >> "${averages_csv}"
     done
 done
 
