@@ -1,6 +1,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <ctime>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -21,6 +22,13 @@ enum class Cell : unsigned char {
     Nonburnable
 };
 
+struct OpenMPTeamObservation {
+    int maximum_threads = 0;
+    int team_size = 0;
+    int number_of_places = 0;
+    std::vector<int> thread_places;
+};
+
 // Change the ignition point or firebreak here to define a different terrain.
 std::vector<Cell> make_initial_grid(std::size_t size, bool firebreak) {
     std::vector<Cell> grid(size * size, Cell::Vegetation);
@@ -37,9 +45,23 @@ std::vector<Cell> make_initial_grid(std::size_t size, bool firebreak) {
 
 // Read only from current; every next cell is assigned before the grids swap.
 void advance_one_step(const std::vector<Cell>& current,
-                      std::vector<Cell>& next, std::size_t size) {
+                      std::vector<Cell>& next, std::size_t size,
+                      OpenMPTeamObservation* observation) {
+#ifndef WILDFIRE_USE_OPENMP
+    (void)observation;
+#endif
 #ifdef WILDFIRE_USE_OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel
+    {
+        if (observation != nullptr) {
+            const int thread = omp_get_thread_num();
+            if (thread == 0) {
+                observation->team_size = omp_get_num_threads();
+            }
+            observation->thread_places[static_cast<std::size_t>(thread)] =
+                omp_get_place_num();
+        }
+        #pragma omp for schedule(static)
 #endif
     for (std::size_t row = 0; row < size; ++row) {
         for (std::size_t column = 0; column < size; ++column) {
@@ -66,6 +88,9 @@ void advance_one_step(const std::vector<Cell>& current,
             }
         }
     }
+#ifdef WILDFIRE_USE_OPENMP
+    }
+#endif
 }
 
 bool parse_nonnegative_integer(std::string_view text, std::size_t& value) {
@@ -80,7 +105,7 @@ bool parse_nonnegative_integer(std::string_view text, std::size_t& value) {
 int argument_error(std::string_view message) {
     std::cerr << "Error: " << message << '\n'
               << "Usage: wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]"
-                 " [--thread-info]\n";
+                 " [--thread-info] [--cpu-time]\n";
     return EXIT_FAILURE;
 }
 
@@ -123,31 +148,19 @@ void print_result(const std::vector<Cell>& grid, std::size_t size,
 }
 
 #ifdef WILDFIRE_USE_OPENMP
-// Run outside the timed update loop. OMP_PLACES=cores makes each reported place
-// a physical core; its processor list identifies the logical CPUs in that core.
-void print_openmp_thread_info() {
-    const int maximum_threads = omp_get_max_threads();
-    const int number_of_places = omp_get_num_places();
-    std::vector<int> thread_places(static_cast<std::size_t>(maximum_threads), -1);
-    int actual_threads = 0;
-
-    #pragma omp parallel shared(actual_threads, thread_places)
-    {
-        const int thread = omp_get_thread_num();
-        thread_places[static_cast<std::size_t>(thread)] = omp_get_place_num();
-        #pragma omp single
-        actual_threads = omp_get_num_threads();
-    }
-
-    std::cout << "openmp_max_threads=" << maximum_threads << '\n'
-              << "openmp_team_size=" << actual_threads << '\n'
+// The observation is populated by the first parallel update and printed only
+// after timing, so it describes the simulation team rather than a probe team.
+void print_openmp_thread_info(const OpenMPTeamObservation& observation) {
+    std::cout << "openmp_observation=update_loop\n"
+              << "openmp_max_threads=" << observation.maximum_threads << '\n'
+              << "openmp_team_size=" << observation.team_size << '\n'
               << "openmp_dynamic=" << omp_get_dynamic() << '\n'
-              << "openmp_num_places=" << number_of_places << '\n';
-    for (int thread = 0; thread < actual_threads; ++thread) {
-        const int place = thread_places[static_cast<std::size_t>(thread)];
+              << "openmp_num_places=" << observation.number_of_places << '\n';
+    for (int thread = 0; thread < observation.team_size; ++thread) {
+        const int place = observation.thread_places[static_cast<std::size_t>(thread)];
         std::cout << "openmp_thread=" << thread << " place=" << place
                   << " logical_processors=";
-        if (place < 0 || place >= number_of_places) {
+        if (place < 0 || place >= observation.number_of_places) {
             std::cout << "unavailable\n";
             continue;
         }
@@ -184,6 +197,7 @@ int main(int argc, char* argv[]) {
     bool show_grid = false;
     bool time = false;
     bool thread_info = false;
+    bool cpu_time = false;
     for (int argument = 3; argument < argc; ++argument) {
         const std::string_view flag = argv[argument];
         if (flag == "--firebreak") {
@@ -206,9 +220,14 @@ int main(int argc, char* argv[]) {
                 return argument_error("Duplicate --thread-info flag.");
             }
             thread_info = true;
+        } else if (flag == "--cpu-time") {
+            if (cpu_time) {
+                return argument_error("Duplicate --cpu-time flag.");
+            }
+            cpu_time = true;
         } else {
             return argument_error(
-                "Unknown option; use --firebreak, --show-grid, --time, or --thread-info.");
+                "Unknown option; use --firebreak, --show-grid, --time, --thread-info, or --cpu-time.");
         }
     }
 
@@ -217,6 +236,9 @@ int main(int argc, char* argv[]) {
         return argument_error("--thread-info requires the wildfire_omp executable.");
     }
 #endif
+    if (thread_info && steps == 0) {
+        return argument_error("--thread-info requires at least one update step.");
+    }
     if (firebreak && size < 3) {
         return argument_error("--firebreak requires SIZE >= 3.");
     }
@@ -232,23 +254,55 @@ int main(int argc, char* argv[]) {
         std::vector<Cell> current = make_initial_grid(size, firebreak);
         std::vector<Cell> next(cell_count);
 
-        const auto start = time ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
+        OpenMPTeamObservation team_observation;
+#ifdef WILDFIRE_USE_OPENMP
+        if (thread_info) {
+            team_observation.maximum_threads = omp_get_max_threads();
+            team_observation.number_of_places = omp_get_num_places();
+            team_observation.thread_places.assign(
+                static_cast<std::size_t>(team_observation.maximum_threads), -1);
+        }
+#endif
+
+        const bool measure_wall_time = time || cpu_time;
+        const auto wall_start = measure_wall_time
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+        const std::clock_t cpu_start = cpu_time ? std::clock() : 0;
         // Always perform exactly STEPS full traversals, even after extinction.
         for (std::size_t step = 0; step < steps; ++step) {
-            advance_one_step(current, next, size);
+            advance_one_step(current, next, size,
+                             thread_info && step == 0 ? &team_observation : nullptr);
             current.swap(next);
         }
-        const double elapsed_seconds = time
-            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
+        const std::clock_t cpu_stop = cpu_time ? std::clock() : 0;
+        const double elapsed_seconds = measure_wall_time
+            ? std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count()
             : 0.0;
         print_result(current, size, steps, show_grid);
-        if (time) {
+        if (measure_wall_time) {
             std::cout << "elapsed_seconds=" << elapsed_seconds << '\n';
+        }
+        if (cpu_time) {
+            if (cpu_start == static_cast<std::clock_t>(-1) ||
+                cpu_stop == static_cast<std::clock_t>(-1)) {
+                std::cout << "process_cpu_seconds=unavailable\n"
+                          << "average_logical_cpus=unavailable\n";
+            } else {
+                const double process_cpu_seconds =
+                    static_cast<double>(cpu_stop - cpu_start) / CLOCKS_PER_SEC;
+                std::cout << "process_cpu_seconds=" << process_cpu_seconds << '\n';
+                if (elapsed_seconds > 0.0) {
+                    std::cout << "average_logical_cpus="
+                              << process_cpu_seconds / elapsed_seconds << '\n';
+                } else {
+                    std::cout << "average_logical_cpus=unavailable\n";
+                }
+            }
         }
 #ifdef WILDFIRE_USE_OPENMP
         if (thread_info) {
-            print_openmp_thread_info();
+            print_openmp_thread_info(team_observation);
         }
 #endif
     } catch (const std::bad_alloc&) {

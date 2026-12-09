@@ -19,7 +19,7 @@ cmake --build build
 
 Both executables use the same command line:
 
-`wildfire SIZE STEPS [--firebreak] [--show-grid] [--time] [--thread-info]`
+`wildfire SIZE STEPS [--firebreak] [--show-grid] [--time] [--thread-info] [--cpu-time]`
 
 - `SIZE` is a positive decimal integer; the grid has `SIZE * SIZE` cells.
 - `STEPS` is a nonnegative decimal integer; zero prints the initialized state.
@@ -30,10 +30,15 @@ Both executables use the same command line:
   It uses `std::chrono::steady_clock` to measure all requested updates and swaps,
   after both grids are initialized and before cell counting or output. Without
   this flag, successful output is unchanged.
-- `--thread-info` is available only in `wildfire_omp`. After the simulation and
-  outside the timed update window, it creates an OpenMP team and reports its
-  actual size, every thread's OpenMP place, and the logical processors in that
-  place. With `OMP_PLACES=cores`, each place represents one physical core.
+- `--thread-info` is available only in `wildfire_omp` and requires at least one
+  step. The first simulation update captures its actual OpenMP team size, every
+  thread's OpenMP place, and the logical processors in that place. The captured
+  values are printed after timing; no separate diagnostic team is created.
+  With `OMP_PLACES=cores`, each valid place represents one physical core.
+- `--cpu-time` enables the same wall timer as `--time` and also appends
+  `process_cpu_seconds` and `average_logical_cpus` (process CPU time divided by
+  wall time). Both clocks bracket the same update-and-swap loop. This is an
+  optional utilization diagnostic, not a replacement for elapsed time.
 
 The flags may appear in any order after the two numbers, once each. Repeated
 flags, including `--time`, are argument errors. Numbers
@@ -75,8 +80,8 @@ and `wildfire_omp` with 1, 2, 4, 8, 16, 32, and 64 threads. OpenMP runs use
 static row scheduling, bind threads to cores, and disable dynamic team sizing.
 Because Slurm counts both hardware threads on each Perlmutter CPU core, the
 script checks that the Slurm step supplies at least 128 logical CPUs per task
-for the 64-thread, one-thread-per-physical-core case. It stops before building
-or measuring if the allocation is smaller.
+for the 64-thread, one-thread-per-physical-core case. Hardware failures name
+`hardware-check.log`; build failures name `build.log` and print its final lines.
 Run the script itself through `srun` so its hostname and CPU details describe
 the compute node rather than a login node. Do not add `--show-grid` to
 performance runs.
@@ -87,7 +92,7 @@ case after 100 steps. These checks do not use `--time`. Their full outputs and
 diffs are retained under `correctness/`; the 129 by 129 comparison includes all
 16,641 cells, not just state totals.
 
-The script also runs one untimed placement probe at each requested thread count
+The script also runs one untimed, one-update placement probe at each requested thread count
 with the same `OMP_DYNAMIC=false`, `OMP_PROC_BIND=close`, and `OMP_PLACES=cores`
 settings used for measurements. `thread-teams.csv` records the requested and
 actual team sizes and number of distinct core places. `thread-placement.csv`
@@ -95,14 +100,20 @@ maps every OpenMP thread to its core place and logical processor IDs; the
 per-CPU table in `node.txt` maps those IDs to physical core and socket IDs.
 Per-probe raw output is retained in `thread-placement-threads*.txt`. The script
 stops before timing if the runtime creates a different team size than requested;
-under Slurm, it also requires one distinct core place per OpenMP thread.
+under Slurm, it also requires one distinct core place per OpenMP thread. The
+one-thread probe selects a physical-core processor set. Every serial timing is
+bound to that same set with `taskset`, and `serial-placement.txt` records and
+verifies the affinity. Each timed one-thread OpenMP run must report the same
+core. This binding is mandatory under Slurm. Hosts such as macOS without a
+supported affinity interface record `unavailable` and may run quick mode, but
+cannot validate the production placement requirement.
 
 Each invocation creates a new directory under `results/`, named with its UTC
 timestamp, node, Slurm job ID, and process ID. It refuses to reuse an existing
-directory. All 160 timed program invocations have separate output files, and
+directory (with a `full` or `quick` suffix). All 160 full-mode timed program invocations have separate output files, and
 `raw-results.txt` contains the same labeled outputs and exact commands in one
-file. Each timed OpenMP process runs its own placement probe only after its
-elapsed time has been captured, and its raw file retains that team/core map.
+file. Each timed OpenMP process prints the team/core map captured by its first
+timed update only after elapsed time has been captured.
 `timings.csv` retains every elapsed time in tabular form, together with the
 requested and observed team sizes. `averages.csv` reports the arithmetic mean
 and sample standard deviation (denominator `repetitions - 1`) for every
@@ -112,6 +123,20 @@ verbose Release build log, `CMakeCache.txt`, compiler version, loaded modules,
 Git revision and status, Slurm environment, threading settings, and node/CPU
 details. The optional first and second script arguments select a build directory
 and results parent directory, respectively.
+
+For a complete local workflow check, use quick mode. It retains both raw repeats,
+computes sample standard deviation, checks the full 129 by 129 grids, benchmarks
+32 and 129 grids for 10 steps, and sweeps 1, 2, and 4 threads:
+
+```sh
+./scripts/benchmark_cpu.sh --quick
+./scripts/benchmark_cpu.sh --quick --cpu-time
+```
+
+`--cpu-time` is also accepted in full mode. It adds process CPU seconds and the
+average-logical-CPU ratio to every raw run and `timings.csv`; without it those
+columns contain `not_requested`. Quick mode requires four online logical CPUs,
+while full mode preserves the 128-logical-CPU preflight requirement.
 
 Keep the complete new results directory. The reported times cover the update
 loop and grid swaps only, not initialization, counting, output, or total job

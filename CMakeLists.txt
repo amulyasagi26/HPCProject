@@ -12,6 +12,22 @@ endfunction()
 
 add_wildfire_executable(wildfire)
 
+# Apple Clang does not search Homebrew's keg-only libomp automatically. Supply
+# hints only when that installation is present; HPC compiler environments keep
+# using CMake's normal OpenMP discovery.
+if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    find_path(WILDFIRE_LIBOMP_INCLUDE_DIR omp.h
+        HINTS /opt/homebrew/opt/libomp/include /usr/local/opt/libomp/include)
+    find_library(WILDFIRE_LIBOMP_LIBRARY omp
+        HINTS /opt/homebrew/opt/libomp/lib /usr/local/opt/libomp/lib)
+    if(WILDFIRE_LIBOMP_INCLUDE_DIR AND WILDFIRE_LIBOMP_LIBRARY)
+        set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp" CACHE STRING "" FORCE)
+        set(OpenMP_CXX_LIB_NAMES "omp" CACHE STRING "" FORCE)
+        set(OpenMP_omp_LIBRARY "${WILDFIRE_LIBOMP_LIBRARY}" CACHE FILEPATH "" FORCE)
+        set(OpenMP_CXX_INCLUDE_DIR "${WILDFIRE_LIBOMP_INCLUDE_DIR}" CACHE PATH "" FORCE)
+    endif()
+endif()
+
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 add_wildfire_executable(wildfire_omp)
 target_compile_definitions(wildfire_omp PRIVATE WILDFIRE_USE_OPENMP=1)
