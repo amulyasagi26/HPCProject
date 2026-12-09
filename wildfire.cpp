@@ -10,6 +10,10 @@
 #include <system_error>
 #include <vector>
 
+#ifdef WILDFIRE_USE_OPENMP
+#include <omp.h>
+#endif
+
 enum class Cell : unsigned char {
     Vegetation,
     Burning,
@@ -75,7 +79,8 @@ bool parse_nonnegative_integer(std::string_view text, std::size_t& value) {
 
 int argument_error(std::string_view message) {
     std::cerr << "Error: " << message << '\n'
-              << "Usage: wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]\n";
+              << "Usage: wildfire SIZE STEPS [--firebreak] [--show-grid] [--time]"
+                 " [--thread-info]\n";
     return EXIT_FAILURE;
 }
 
@@ -117,6 +122,50 @@ void print_result(const std::vector<Cell>& grid, std::size_t size,
     }
 }
 
+#ifdef WILDFIRE_USE_OPENMP
+// Run outside the timed update loop. OMP_PLACES=cores makes each reported place
+// a physical core; its processor list identifies the logical CPUs in that core.
+void print_openmp_thread_info() {
+    const int maximum_threads = omp_get_max_threads();
+    const int number_of_places = omp_get_num_places();
+    std::vector<int> thread_places(static_cast<std::size_t>(maximum_threads), -1);
+    int actual_threads = 0;
+
+    #pragma omp parallel shared(actual_threads, thread_places)
+    {
+        const int thread = omp_get_thread_num();
+        thread_places[static_cast<std::size_t>(thread)] = omp_get_place_num();
+        #pragma omp single
+        actual_threads = omp_get_num_threads();
+    }
+
+    std::cout << "openmp_max_threads=" << maximum_threads << '\n'
+              << "openmp_team_size=" << actual_threads << '\n'
+              << "openmp_dynamic=" << omp_get_dynamic() << '\n'
+              << "openmp_num_places=" << number_of_places << '\n';
+    for (int thread = 0; thread < actual_threads; ++thread) {
+        const int place = thread_places[static_cast<std::size_t>(thread)];
+        std::cout << "openmp_thread=" << thread << " place=" << place
+                  << " logical_processors=";
+        if (place < 0 || place >= number_of_places) {
+            std::cout << "unavailable\n";
+            continue;
+        }
+
+        const int processor_count = omp_get_place_num_procs(place);
+        std::vector<int> processors(static_cast<std::size_t>(processor_count));
+        omp_get_place_proc_ids(place, processors.data());
+        for (int processor = 0; processor < processor_count; ++processor) {
+            if (processor != 0) {
+                std::cout << ';';
+            }
+            std::cout << processors[static_cast<std::size_t>(processor)];
+        }
+        std::cout << '\n';
+    }
+}
+#endif
+
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         return argument_error("SIZE and STEPS are required.");
@@ -134,6 +183,7 @@ int main(int argc, char* argv[]) {
     bool firebreak = false;
     bool show_grid = false;
     bool time = false;
+    bool thread_info = false;
     for (int argument = 3; argument < argc; ++argument) {
         const std::string_view flag = argv[argument];
         if (flag == "--firebreak") {
@@ -151,11 +201,22 @@ int main(int argc, char* argv[]) {
                 return argument_error("Duplicate --time flag.");
             }
             time = true;
+        } else if (flag == "--thread-info") {
+            if (thread_info) {
+                return argument_error("Duplicate --thread-info flag.");
+            }
+            thread_info = true;
         } else {
-            return argument_error("Unknown option; use --firebreak, --show-grid, or --time.");
+            return argument_error(
+                "Unknown option; use --firebreak, --show-grid, --time, or --thread-info.");
         }
     }
 
+#ifndef WILDFIRE_USE_OPENMP
+    if (thread_info) {
+        return argument_error("--thread-info requires the wildfire_omp executable.");
+    }
+#endif
     if (firebreak && size < 3) {
         return argument_error("--firebreak requires SIZE >= 3.");
     }
@@ -185,6 +246,11 @@ int main(int argc, char* argv[]) {
         if (time) {
             std::cout << "elapsed_seconds=" << elapsed_seconds << '\n';
         }
+#ifdef WILDFIRE_USE_OPENMP
+        if (thread_info) {
+            print_openmp_thread_info();
+        }
+#endif
     } catch (const std::bad_alloc&) {
         std::cerr << "Error: insufficient memory for the two grids.\n";
         return EXIT_FAILURE;
