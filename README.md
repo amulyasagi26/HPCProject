@@ -151,6 +151,74 @@ and incomplete repetition sets mark the result failed while preserving raw logs.
 sample standard deviation (denominator repetitions minus one) for upload,
 update-loop, download, host-input-to-host-result, and elapsed times.
 
+## Optional MPI + CUDA target
+
+`wildfire_mpi_cuda` is built only with `WILDFIRE_ENABLE_CUDA=ON` and
+`WILDFIRE_ENABLE_MPI_CUDA=ON`:
+
+```sh
+module load cudatoolkit cray-mpich
+cmake -S . -B build-mpi-cuda -DCMAKE_BUILD_TYPE=Release \
+  -DWILDFIRE_ENABLE_CUDA=ON -DWILDFIRE_ENABLE_MPI_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build build-mpi-cuda --target wildfire wildfire_cuda wildfire_mpi_cuda --verbose
+```
+
+The executable interface is `ROWS COLUMNS STEPS [--firebreak] [--show-grid]
+[--time] [--block-size 128|256|512] [--diagnostic]`. It decomposes horizontal
+rows evenly (earlier ranks receive an extra row), with one rank per GPU. The
+mapping uses `SLURM_LOCALID` when available and otherwise a hostname-local
+fallback; `CUDA_VISIBLE_DEVICES` is respected through the local CUDA device
+index. It records hostname, rank, local rank, GPU UUID, local rows, and global
+row offset.
+
+Every rank keeps two device grids with top/bottom halo rows. Each step copies
+only the first and last local device rows to reusable host buffers, exchanges
+those boundary rows with `MPI_Sendrecv`, uploads received halos, launches a
+CUDA kernel over local rows, and swaps device grids. This is a synchronous
+communication baseline; computation and halo exchange are not overlapped.
+
+With `--time`, the root prints synchronized distributed update-loop wall time,
+per-rank maximum compute, halo staging, MPI exchange and final transfer values,
+initialization, and elapsed update time. `--diagnostic` additionally reports
+rank mappings, final per-rank counts, and communication bytes. Initialization
+and final download are separate from the distributed update loop.
+
+Perlmutter 1/2/4-GPU launch examples:
+
+```sh
+salloc --nodes 1 --constraint gpu --gpus-per-node 4 --time 00:30:00 --account <project>
+srun --nodes 1 --ntasks 1 --gpus 1 --cpu-bind=cores \
+  ./build-mpi-cuda/wildfire_mpi_cuda 129 129 6 --show-grid
+srun --nodes 1 --ntasks 2 --gpus-per-task 1 --cpu-bind=cores \
+  ./build-mpi-cuda/wildfire_mpi_cuda 129 129 6 --show-grid
+srun --nodes 1 --ntasks 4 --gpus-per-task 1 --cpu-bind=cores \
+  ./build-mpi-cuda/wildfire_mpi_cuda 129 129 6 --show-grid
+```
+
+For 8 ranks on two nodes, use:
+
+```sh
+salloc --nodes 2 --ntasks-per-node 4 --constraint gpu --gpus-per-node 4 --time 01:00:00 --account <project>
+srun --nodes 2 --ntasks 8 --gpus-per-task 1 --cpu-bind=cores \
+  ./build-mpi-cuda/wildfire_mpi_cuda 4096 16384 500 --time
+```
+
+Run validation and benchmarks:
+
+```sh
+./scripts/validate_mpi_cuda.sh build-mpi-cuda
+./scripts/benchmark_mpi_cuda.sh build-mpi-cuda
+./scripts/benchmark_mpi_cuda.sh --quick build-mpi-cuda
+./scripts/benchmark_mpi_cuda.sh --ranks 1,2,4,8 build-mpi-cuda
+```
+
+Full strong scaling covers 8192², 16384², and 32768² over 1/2/4 GPUs; weak
+scaling covers 4096 local rows × 16384 columns per GPU. Both use 500 steps and
+five repetitions. Quick mode is for local/MPI smoke checks only. MPI, CUDA, and
+GPU performance validation require execution on Perlmutter and cannot be claimed
+from shell/mock checks.
+
 ## CPU performance measurements on Perlmutter
 
 Build an optimized executable with the compiler environment you intend to use:
