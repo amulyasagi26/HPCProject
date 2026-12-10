@@ -178,14 +178,23 @@ Every rank keeps two device grids with top/bottom halo rows. Each step copies
 only the first and last local device rows to reusable host buffers, exchanges
 those boundary rows with `MPI_Sendrecv`, uploads received halos, launches a
 CUDA kernel over local rows, and swaps device grids. This is a synchronous
-communication baseline; computation and halo exchange are not overlapped.
+communication baseline; computation and halo exchange are not overlapped. A
+normal run relies on the blocking halo copies for the required dependencies and
+performs one final device synchronization before stopping the distributed
+update-loop timer. It does not add per-phase clocks or per-kernel diagnostic
+synchronizations.
 
 With `--time`, all ranks perform one start barrier, then the root prints the
-maximum synchronized update-loop wall time together with per-rank maximum
-compute, halo staging, MPI-only exchange and final transfer values,
-initialization, and elapsed update time. `--diagnostic` additionally reports
-rank mappings, final per-rank counts, and communication bytes. Initialization
-and final download are separate from the distributed update loop.
+maximum synchronized update-loop wall time. `--diagnostic` adds deliberately
+synchronized measurements for boundary staging, MPI-only exchange, halo
+uploads, kernel execution, and final result transfer, plus rank mappings, final
+per-rank counts, and communication bytes. The reported initialization scope is
+the per-rank host grid-with-halos construction and two initial full device-grid
+uploads; allocation, terrain construction, and MPI/CUDA startup are outside it.
+Initialization and final download are outside the distributed update loop.
+Before simulation, ranks exchange hostnames and GPU UUIDs and abort if two ranks
+on the same node selected the same physical GPU. Complete local grids are
+gathered to rank zero only when `--show-grid` is requested.
 
 Perlmutter 1/2/4-GPU launch examples:
 
@@ -211,16 +220,27 @@ Run validation and benchmarks:
 
 ```sh
 ./scripts/validate_mpi_cuda.sh build-mpi-cuda
+./scripts/validate_mpi_cuda.sh --ranks 1,2,4 build-mpi-cuda
+./scripts/validate_mpi_cuda.sh --ranks 8 build-mpi-cuda
 ./scripts/benchmark_mpi_cuda.sh build-mpi-cuda
 ./scripts/benchmark_mpi_cuda.sh --quick build-mpi-cuda
 ./scripts/benchmark_mpi_cuda.sh --ranks 1,2,4,8 build-mpi-cuda
 ```
 
-Full strong scaling covers 8192², 16384², and 32768² over 1/2/4 GPUs; weak
-scaling covers 4096 local rows × 16384 columns per GPU. Both use 500 steps and
-five repetitions. Quick mode is for local/MPI smoke checks only. MPI, CUDA, and
-GPU performance validation require execution on Perlmutter and cannot be claimed
-from shell/mock checks.
+Validation defaults to ranks 1, 2, and 4; rank 8 is opt-in and uses two nodes
+with four tasks per node under Slurm. It extracts exactly the requested number
+of grid rows at the requested width, excludes metadata and timing lines, and
+then compares complete grid content. The benchmark passes its requested rank
+list to validation, launches the single-GPU baseline through the same launcher
+helper, keeps normal repetitions free of `--diagnostic`, and stores one separate
+diagnostic phase run per configuration in `diagnostics.csv`.
+
+Full strong scaling covers 8192², 16384², and 32768²; weak scaling covers 4096
+local rows × 16384 columns per GPU. The default rank list is 1/2/4 GPUs and an
+explicit rank list may add 8 GPUs. Both use 500 steps and five repetitions.
+Quick mode is for local/MPI smoke checks only. MPI, CUDA, and GPU performance
+validation require execution on Perlmutter and cannot be claimed from
+shell/mock checks.
 
 ## CPU performance measurements on Perlmutter
 

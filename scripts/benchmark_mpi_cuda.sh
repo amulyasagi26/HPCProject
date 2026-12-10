@@ -29,7 +29,7 @@ mpi_cuda_executable="${build_directory}/wildfire_mpi_cuda"
 serial_executable="${build_directory}/wildfire"
 single_gpu_executable="${build_directory}/wildfire_cuda"
 
-[[ "${ranks_requested}" != ,* && "${ranks_requested}" != *, && "${ranks_requested}" != *,,* ]] || { printf 'Error: malformed --ranks list: %s\n' "${ranks_requested}" >&2; exit 2; }
+[[ -n "${ranks_requested}" && "${ranks_requested}" != ,* && "${ranks_requested}" != *, && "${ranks_requested}" != *,,* ]] || { printf 'Error: malformed --ranks list: %s\n' "${ranks_requested}" >&2; exit 2; }
 IFS=',' read -r -a rank_counts <<< "${ranks_requested}"
 seen_ranks=' '
 for rank_count in "${rank_counts[@]}"; do
@@ -99,7 +99,9 @@ run_mpi() {
 
 correctness_directory="${results_directory}/correctness"
 mkdir -- "${correctness_directory}"
-if ! "${source_directory}/scripts/validate_mpi_cuda.sh" "${build_directory}" > "${correctness_directory}/validate.txt" 2>&1; then
+if ! "${source_directory}/scripts/validate_mpi_cuda.sh" \
+    --ranks "${ranks_requested}" "${build_directory}" \
+    > "${correctness_directory}/validate.txt" 2>&1; then
   printf 'Error: MPI+CUDA correctness validation failed. Log: %s\n' "${correctness_directory}/validate.txt" >&2
   exit 1
 fi
@@ -107,7 +109,9 @@ fi
 raw_results="${results_directory}/raw-results.txt"
 timings_csv="${results_directory}/timings.csv"
 averages_csv="${results_directory}/averages.csv"
-printf 'scaling,size,rows,columns,ranks,repetition,distributed_update_loop_seconds,compute_max_seconds,halo_staging_max_seconds,mpi_exchange_max_seconds,initialization_seconds,final_result_transfer_max_seconds,raw_output\n' > "${timings_csv}"
+printf 'scaling,size,rows,columns,ranks,repetition,distributed_update_loop_seconds,raw_output\n' > "${timings_csv}"
+diagnostics_csv="${results_directory}/diagnostics.csv"
+printf 'scaling,size,rows,columns,ranks,compute_max_seconds,halo_staging_max_seconds,mpi_exchange_max_seconds,halo_upload_max_seconds,local_grid_initialization_max_seconds,final_result_transfer_max_seconds,raw_output\n' > "${diagnostics_csv}"
 single_gpu_csv="${results_directory}/single-gpu-timings.csv"
 printf 'size,repetition,elapsed_seconds,upload_seconds,download_seconds,host_input_to_host_result_seconds,raw_output\n' > "${single_gpu_csv}"
 printf 'run=0\n' > "${raw_results}"
@@ -124,7 +128,7 @@ run_configuration() {
   local scaling=$1 size=$2 ranks=$3 columns=$4
   for repetition in $(seq 1 "${repetitions}"); do
     local raw="${results_directory}/raw-${scaling}-${size}-r${ranks}-rep${repetition}.txt"
-    local command=("${mpi_cuda_executable}" "$size" "$columns" "$steps" --time --diagnostic)
+    local command=("${mpi_cuda_executable}" "$size" "$columns" "$steps" --time)
     if ! {
       printf 'command='; printf '%q ' "${command[@]}"; printf '\n'
       run_mpi "$ranks" "${command[@]}"
@@ -140,26 +144,52 @@ run_configuration() {
     } >> "${raw_results}"
 
     local distributed=$(sed -n 's/^distributed_update_loop_seconds=//p' "${raw}" | tail -n1)
-    local compute=$(sed -n 's/^max_compute_seconds=//p' "${raw}" | tail -n1)
-    local staging=$(sed -n 's/^max_halo_staging_seconds=//p' "${raw}" | tail -n1)
-    local exchange=$(sed -n 's/^max_mpi_exchange_seconds=//p' "${raw}" | tail -n1)
-    local initialization=$(sed -n 's/^initialization_seconds=//p' "${raw}" | tail -n1)
-    local transfer=$(sed -n 's/^final_result_transfer_seconds=//p' "${raw}" | tail -n1)
-    for pair in distributed:"${distributed}" compute:"${compute}" staging:"${staging}" exchange:"${exchange}" initialization:"${initialization}" transfer:"${transfer}"; do
+    for pair in distributed:"${distributed}"; do
       local name=${pair%%:*}; local value=${pair#*:}
       if [[ ! "${value}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
         printf 'Error: missing/malformed %s in %s\n' "${name}" "${raw}" >&2; exit 1
       fi
     done
-    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-      "$scaling" "$size" "$size" "$columns" "$ranks" "$repetition" "$distributed" "$compute" "$staging" "$exchange" "$initialization" "$transfer" "$(basename "$raw")" >> "${timings_csv}"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \
+      "$scaling" "$size" "$size" "$columns" "$ranks" "$repetition" \
+      "$distributed" "$(basename "$raw")" >> "${timings_csv}"
   done
+
+  local diagnostic_raw="${results_directory}/diagnostic-${scaling}-${size}-r${ranks}.txt"
+  local diagnostic_command=("${mpi_cuda_executable}" "$size" "$columns" "$steps" --time --diagnostic)
+  if ! {
+    printf 'command='; printf '%q ' "${diagnostic_command[@]}"; printf '\n'
+    run_mpi "$ranks" "${diagnostic_command[@]}"
+  } > "${diagnostic_raw}" 2>&1; then
+    printf 'Error: MPI+CUDA diagnostic run failed for scaling=%s size=%s ranks=%s. Raw: %s\n' \
+      "$scaling" "$size" "$ranks" "$diagnostic_raw" >&2
+    exit 1
+  fi
+  local compute=$(sed -n 's/^max_compute_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  local staging=$(sed -n 's/^max_halo_staging_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  local exchange=$(sed -n 's/^max_mpi_exchange_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  local halo_upload=$(sed -n 's/^max_halo_upload_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  local initialization=$(sed -n 's/^local_grid_initialization_max_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  local transfer=$(sed -n 's/^final_result_transfer_max_seconds=//p' "${diagnostic_raw}" | tail -n1)
+  for pair in compute:"${compute}" staging:"${staging}" exchange:"${exchange}" \
+      halo_upload:"${halo_upload}" initialization:"${initialization}" transfer:"${transfer}"; do
+    local name=${pair%%:*}; local value=${pair#*:}
+    if [[ ! "${value}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+      printf 'Error: missing/malformed diagnostic %s in %s\n' \
+        "${name}" "${diagnostic_raw}" >&2; exit 1
+    fi
+  done
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "$scaling" "$size" "$size" "$columns" "$ranks" "$compute" "$staging" \
+    "$exchange" "$halo_upload" "$initialization" "$transfer" \
+    "$(basename "$diagnostic_raw")" >> "${diagnostics_csv}"
 }
 
 for size in "${strong_sizes[@]}"; do
   for repetition in $(seq 1 "${repetitions}"); do
     raw="${results_directory}/raw-single-gpu-${size}-rep${repetition}.txt"
-    if ! "${single_gpu_executable}" "$size" "$steps" --block-size 256 --time > "${raw}" 2>&1; then
+    if ! run_mpi 1 "${single_gpu_executable}" "$size" "$steps" \
+        --block-size 256 --time > "${raw}" 2>&1; then
       printf 'Error: existing single-GPU baseline failed. Raw: %s\n' "${raw}" >&2; exit 1
     fi
     elapsed=$(sed -n 's/^elapsed_seconds=//p' "${raw}" | tail -n1)
@@ -211,7 +241,7 @@ for row in rows:
 missing_keys = expected_keys - set(configs)
 if missing_keys:
     raise SystemExit(f'missing expected benchmark configurations: {sorted(missing_keys)}')
-fields = ['distributed_update_loop_seconds','compute_max_seconds','halo_staging_max_seconds','mpi_exchange_max_seconds','initialization_seconds','final_result_transfer_max_seconds']
+fields = ['distributed_update_loop_seconds']
 with open(target, 'w', newline='') as f:
     writer = csv.writer(f)
     writer.writerow(['scaling','size','ranks','repetitions'] + [name+'_mean' for name in fields] + [name+'_sample_sd' for name in fields])
