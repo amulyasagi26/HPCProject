@@ -1,8 +1,9 @@
-# Serial and CPU OpenMP wildfire simulation
+# Serial, CPU OpenMP, and single-GPU CUDA wildfire simulation
 
 A deterministic C++17 simulation for CSC 746, with a serial reference executable
-and a CPU OpenMP executable. Build it with a C++17 compiler, OpenMP, and CMake
-3.16 or newer.
+and CPU OpenMP executable. An optional CUDA target supplies the single-GPU
+version. CPU-only builds require a C++17 compiler, OpenMP, and CMake 3.16 or
+newer; they do not require a CUDA toolkit.
 
 ## Build and run
 
@@ -53,6 +54,68 @@ loop for each grid update. The implicit barrier completes the update before the
 grids are swapped. Both targets are built from the same source and use the same
 terrain, update rules, validation, output, and timed region. CMake links OpenMP
 only to `wildfire_omp`.
+
+## CUDA build and validation on Perlmutter
+
+Run these commands in the project directory on a Perlmutter GPU node. Replace
+`<project>` with the NERSC project account to charge:
+
+```sh
+module load cudatoolkit
+salloc --nodes 1 --constraint gpu --qos shared_interactive --time 00:30:00 \
+    --account <project> --gpus 1
+srun --nodes 1 --ntasks 1 --gpus 1 --cpu-bind=cores --pty bash
+# Run the remaining commands inside the compute-node shell opened by srun.
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release \
+    -DWILDFIRE_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80
+cmake --build build-cuda --target wildfire wildfire_cuda --verbose
+./scripts/validate_cuda.sh build-cuda
+./build-cuda/wildfire_cuda 512 100 --time
+```
+
+`wildfire_cuda` accepts
+`SIZE STEPS [--firebreak] [--show-grid] [--time]`. It uses a fixed
+256x1x1 block and one thread per cell; excess threads return after a bounds
+check. Two device grids are allocated once. The initialized host grid is
+uploaded once, every update kernel reads only the current device grid and
+writes the next one, device pointers swap after each step, and the final grid is
+downloaded once. CUDA allocations, transfers, launches, synchronized execution,
+and releases are checked for errors.
+
+With `--time`, the program reports the assigned GPU model, CUDA block and grid
+dimensions, and these host-clock intervals in seconds:
+
+- `upload_seconds`: the synchronous initial host-to-device copy.
+- `update_loop_seconds`: all kernel launches and swaps, ending only after
+  `cudaDeviceSynchronize` confirms that the final update completed.
+- `download_seconds`: the synchronous final device-to-host copy.
+- `host_input_to_host_result_seconds`: the enclosing interval from the initial
+  grid being ready in host memory through the final grid being back in host
+  memory. It includes the preceding three intervals but excludes device
+  allocation, initialization, result counting, and printing.
+
+`elapsed_seconds` repeats `update_loop_seconds` under the serial program's field
+name so CPU and GPU update-loop results can be consumed consistently.
+
+The validation script compares complete output grids, not only state totals,
+against `wildfire` for zero steps, open terrain, a firebreak, and a 129x129
+grid:
+
+```sh
+diff <(./build-cuda/wildfire 5 0 --show-grid) \
+     <(./build-cuda/wildfire_cuda 5 0 --show-grid)
+diff <(./build-cuda/wildfire 5 6 --show-grid) \
+     <(./build-cuda/wildfire_cuda 5 6 --show-grid)
+diff <(./build-cuda/wildfire 5 6 --firebreak --show-grid) \
+     <(./build-cuda/wildfire_cuda 5 6 --firebreak --show-grid)
+diff <(./build-cuda/wildfire 129 100 --show-grid) \
+     <(./build-cuda/wildfire_cuda 129 100 --show-grid)
+```
+
+The 129x129 case exercises a partial final CUDA block. Do not add `--time` to
+correctness comparisons because timing and device metadata are intentionally
+additional output. CUDA is disabled by default, so the CPU build and
+`scripts/benchmark_cpu.sh` workflow below are unchanged.
 
 ## CPU performance measurements on Perlmutter
 

@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(Wildfire LANGUAGES CXX)
 
+option(WILDFIRE_ENABLE_CUDA "Build the single-GPU CUDA executable" OFF)
+
 function(add_wildfire_executable target)
     add_executable(${target} wildfire.cpp)
     set_target_properties(${target} PROPERTIES
@@ -32,3 +34,19 @@ find_package(OpenMP REQUIRED COMPONENTS CXX)
 add_wildfire_executable(wildfire_omp)
 target_compile_definitions(wildfire_omp PRIVATE WILDFIRE_USE_OPENMP=1)
 target_link_libraries(wildfire_omp PRIVATE OpenMP::OpenMP_CXX)
+
+if(WILDFIRE_ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(NOT CMAKE_CUDA_COMPILER)
+        message(FATAL_ERROR
+            "WILDFIRE_ENABLE_CUDA=ON, but CMake could not find a CUDA compiler")
+    endif()
+    enable_language(CUDA)
+    add_executable(wildfire_cuda wildfire_cuda.cu)
+    set_target_properties(wildfire_cuda PROPERTIES
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED YES
+        CUDA_EXTENSIONS NO
+    )
+endif()
