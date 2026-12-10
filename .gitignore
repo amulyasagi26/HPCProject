@@ -1,8 +1,21 @@
 # Generated CMake build directories
 /build/
 /build-release/
+/build-*/
 /results/
 /cmake-build-*/
+
+# Raw experiment bundles and profiler databases stay outside Git. Compact
+# analyses, CSV summaries, and exported figures belong under docs/.
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.nsys-rep
+*.qdrep
+*.ncu-rep
+*.sqlite
+*.sqlite3
 
 # Local JetBrains project settings
 /.idea/

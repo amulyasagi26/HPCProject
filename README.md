@@ -5,6 +5,10 @@ and CPU OpenMP executable. An optional CUDA target supplies the single-GPU
 version. CPU-only builds require a C++17 compiler, OpenMP, and CMake 3.16 or
 newer; they do not require a CUDA toolkit.
 
+The compact, versioned experiment record is indexed in
+[`docs/EXPERIMENT_INDEX.md`](docs/EXPERIMENT_INDEX.md). Raw result archives,
+build trees, and profiler databases are intentionally kept outside Git.
+
 ## Build and run
 
 From the project directory:
@@ -154,12 +158,21 @@ update-loop, download, host-input-to-host-result, and elapsed times.
 ## Optional MPI + CUDA target
 
 `wildfire_mpi_cuda` is built only with `WILDFIRE_ENABLE_CUDA=ON` and
-`WILDFIRE_ENABLE_MPI_CUDA=ON`:
+`WILDFIRE_ENABLE_MPI_CUDA=ON`. The following is the validated Perlmutter build.
+It uses GNU `g++-14` for ordinary C++ and as nvcc's host compiler, while the
+Cray `CC` wrapper supplies MPI C++. `MPI_ASSUME_NO_BUILTIN_MPI=ON` prevents
+CMake's compiler checks from assuming that the non-wrapper GNU compiler has
+built-in MPI support:
 
 ```sh
-module load cudatoolkit cray-mpich
+module load PrgEnv-gnu cudatoolkit cray-mpich
 cmake -S . -B build-mpi-cuda -DCMAKE_BUILD_TYPE=Release \
-  -DWILDFIRE_ENABLE_CUDA=ON -DWILDFIRE_ENABLE_MPI_CUDA=ON \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-14 \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14 \
+  -DMPI_CXX_COMPILER=CC \
+  -DMPI_ASSUME_NO_BUILTIN_MPI=ON \
+  -DWILDFIRE_ENABLE_CUDA=ON \
+  -DWILDFIRE_ENABLE_MPI_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=80
 cmake --build build-mpi-cuda --target wildfire wildfire_cuda wildfire_mpi_cuda --verbose
 ```
@@ -216,14 +229,25 @@ srun --nodes 2 --ntasks 8 --gpus-per-task 1 --cpu-bind=cores \
   ./build-mpi-cuda/wildfire_mpi_cuda 4096 16384 500 --time
 ```
 
-Run validation and benchmarks:
+From a one-node, four-GPU allocation, run the validated single-GPU and default
+1/2/4-rank correctness checks, then either the quick smoke benchmark or full
+benchmark:
 
 ```sh
-./scripts/validate_mpi_cuda.sh build-mpi-cuda
+srun --nodes 1 --ntasks 1 --gpus-per-task 1 --cpu-bind=cores \
+  ./scripts/validate_cuda.sh build-mpi-cuda
 ./scripts/validate_mpi_cuda.sh --ranks 1,2,4 build-mpi-cuda
-./scripts/validate_mpi_cuda.sh --ranks 8 build-mpi-cuda
-./scripts/benchmark_mpi_cuda.sh build-mpi-cuda
 ./scripts/benchmark_mpi_cuda.sh --quick build-mpi-cuda
+./scripts/benchmark_mpi_cuda.sh --ranks 1,2,4 build-mpi-cuda
+```
+
+Eight-rank validation and benchmarking require a two-node allocation with four
+tasks and four GPUs per node:
+
+```sh
+salloc --nodes 2 --ntasks-per-node 4 --constraint gpu --gpus-per-node 4 \
+  --time 01:00:00 --account <project>
+./scripts/validate_mpi_cuda.sh --ranks 8 build-mpi-cuda
 ./scripts/benchmark_mpi_cuda.sh --ranks 1,2,4,8 build-mpi-cuda
 ```
 
@@ -370,8 +394,7 @@ runs the step loop, swaps the grids, and calls `print_result`.
 
 ## Acceptance checks
 
-The complete reference grids are in `Wildfire_Serial_Codex_Brief.md`. Useful
-checks after building:
+Useful checks after building are:
 
 ```sh
 ./build/wildfire 5 0 --show-grid
