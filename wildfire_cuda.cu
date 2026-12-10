@@ -21,7 +21,7 @@ enum class Cell : unsigned char {
 };
 static_assert(sizeof(Cell) == 1, "Each cell must occupy one byte.");
 
-constexpr unsigned int kBlockSize = 256;
+constexpr unsigned int kDefaultBlockSize = 256;
 
 std::vector<Cell> make_initial_grid(std::size_t size, bool firebreak) {
     std::vector<Cell> grid(size * size, Cell::Vegetation);
@@ -75,7 +75,7 @@ bool parse_nonnegative_integer(std::string_view text, std::size_t& value) {
 int argument_error(std::string_view message) {
     std::cerr << "Error: " << message << '\n'
               << "Usage: wildfire_cuda SIZE STEPS [--firebreak] [--show-grid]"
-                 " [--time]\n";
+                 " [--time] [--block-size 128|256|512]\n";
     return EXIT_FAILURE;
 }
 
@@ -172,6 +172,8 @@ int main(int argc, char* argv[]) {
     bool firebreak = false;
     bool show_grid = false;
     bool time = false;
+    unsigned int block_size = kDefaultBlockSize;
+    bool block_size_set = false;
     for (int argument = 3; argument < argc; ++argument) {
         const std::string_view flag = argv[argument];
         if (flag == "--firebreak") {
@@ -183,9 +185,22 @@ int main(int argc, char* argv[]) {
         } else if (flag == "--time") {
             if (time) return argument_error("Duplicate --time flag.");
             time = true;
+        } else if (flag == "--block-size") {
+            if (++argument >= argc) {
+                return argument_error("--block-size requires a value: 128, 256, or 512.");
+            }
+            if (block_size_set) {
+                return argument_error("Duplicate --block-size option.");
+            }
+            block_size_set = true;
+            const std::string_view value = argv[argument];
+            if (value == "128") block_size = 128;
+            else if (value == "256") block_size = 256;
+            else if (value == "512") block_size = 512;
+            else return argument_error("--block-size must be 128, 256, or 512.");
         } else {
             return argument_error(
-                "Unknown option; use --firebreak, --show-grid, or --time.");
+                "Unknown option; use --firebreak, --show-grid, --time, or --block-size.");
         }
     }
 
@@ -211,8 +226,15 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
 
+        if (block_size > static_cast<unsigned int>(properties.maxThreadsDim[0]) ||
+            block_size > static_cast<unsigned int>(properties.maxThreadsPerBlock)) {
+            std::cerr << "Error: --block-size " << block_size
+                      << " exceeds this device's thread limit of "
+                      << properties.maxThreadsPerBlock << " threads per block.\n";
+            return EXIT_FAILURE;
+        }
         const std::size_t block_count =
-            (cell_count - 1) / kBlockSize + 1;
+            (cell_count - 1) / block_size + 1;
         if (block_count > static_cast<std::size_t>(properties.maxGridSize[0])) {
             std::cerr << "Error: the grid requires more CUDA blocks than the device supports.\n";
             return EXIT_FAILURE;
@@ -241,7 +263,7 @@ int main(int argc, char* argv[]) {
 
         const auto update_start = Clock::now();
         for (std::size_t step = 0; step < steps; ++step) {
-            advance_one_step<<<static_cast<unsigned int>(block_count), kBlockSize>>>(
+            advance_one_step<<<static_cast<unsigned int>(block_count), block_size>>>(
                 device.current, device.next, size, cell_count);
             if (!cuda_ok(cudaGetLastError(), "launching an update kernel")) {
                 return EXIT_FAILURE;
@@ -272,7 +294,7 @@ int main(int argc, char* argv[]) {
             };
             const double update_seconds = seconds(update_stop - update_start);
             std::cout << "gpu_model=" << properties.name << '\n'
-                      << "cuda_block_dimensions=" << kBlockSize << "x1x1\n"
+                      << "cuda_block_dimensions=" << block_size << "x1x1\n"
                       << "cuda_grid_dimensions=" << block_count << "x1x1\n"
                       << "upload_seconds=" << seconds(upload_stop - upload_start) << '\n'
                       << "elapsed_seconds=" << update_seconds << '\n'

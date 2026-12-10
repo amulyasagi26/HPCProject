@@ -74,9 +74,14 @@ cmake --build build-cuda --target wildfire wildfire_cuda --verbose
 ```
 
 `wildfire_cuda` accepts
-`SIZE STEPS [--firebreak] [--show-grid] [--time]`. It uses a fixed
-256x1x1 block and one thread per cell; excess threads return after a bounds
-check. Two device grids are allocated once. The initialized host grid is
+`SIZE STEPS [--firebreak] [--show-grid] [--time] [--block-size 128|256|512]`.
+It supports 128x1x1, 256x1x1, and 512x1x1 blocks and uses 256x1x1 by default.
+The option is decimal, appears at most once, and is rejected unless 128, 256,
+or 512 is requested. One CUDA thread processes one cell; excess threads return
+after a bounds check. The implementation also rejects block sizes above the
+selected device's maximum threads per block and grid sizes above its maximum
+grid dimension. It prints the actual `cuda_block_dimensions` and
+`cuda_grid_dimensions` with `--time`. Two device grids are allocated once. The initialized host grid is
 uploaded once, every update kernel reads only the current device grid and
 writes the next one, device pointers swap after each step, and the final grid is
 downloaded once. CUDA allocations, transfers, launches, synchronized execution,
@@ -101,24 +106,46 @@ dimensions, and these host-clock intervals in seconds:
 name so CPU and GPU update-loop results can be consumed consistently.
 
 The validation script compares complete output grids, not only state totals,
-against `wildfire` for zero steps, open terrain, a firebreak, and a 129x129
-grid:
+against `wildfire` for every supported block size: zero steps, open terrain,
+a firebreak, and a 129x129 grid. The 129x129 case includes the partial final
+block with all 16,641 cells:
 
 ```sh
-diff <(./build-cuda/wildfire 5 0 --show-grid) \
-     <(./build-cuda/wildfire_cuda 5 0 --show-grid)
-diff <(./build-cuda/wildfire 5 6 --show-grid) \
-     <(./build-cuda/wildfire_cuda 5 6 --show-grid)
-diff <(./build-cuda/wildfire 5 6 --firebreak --show-grid) \
-     <(./build-cuda/wildfire_cuda 5 6 --firebreak --show-grid)
-diff <(./build-cuda/wildfire 129 100 --show-grid) \
-     <(./build-cuda/wildfire_cuda 129 100 --show-grid)
+for block_size in 128 256 512; do
+  diff <(./build-cuda/wildfire 5 0 --show-grid) \
+       <(./build-cuda/wildfire_cuda 5 0 --show-grid --block-size "${block_size}")
+  diff <(./build-cuda/wildfire 5 6 --show-grid) \
+       <(./build-cuda/wildfire_cuda 5 6 --show-grid --block-size "${block_size}")
+  diff <(./build-cuda/wildfire 5 6 --firebreak --show-grid) \
+       <(./build-cuda/wildfire_cuda 5 6 --firebreak --show-grid --block-size "${block_size}")
+  diff <(./build-cuda/wildfire 129 100 --show-grid) \
+       <(./build-cuda/wildfire_cuda 129 100 --show-grid --block-size "${block_size}")
+done
 ```
 
 The 129x129 case exercises a partial final CUDA block. Do not add `--time` to
 correctness comparisons because timing and device metadata are intentionally
 additional output. CUDA is disabled by default, so the CPU build and
 `scripts/benchmark_cpu.sh` workflow below are unchanged.
+
+### Controlled CUDA measurements
+
+Build a CUDA Release executable on a GPU node, then run the full experiment:
+
+```sh
+./scripts/benchmark_gpu.sh build-cuda
+./scripts/benchmark_gpu.sh --quick build-cuda
+```
+
+Full mode tests grid sides 512, 1024, 2048, 4096, 8192, and 16384 with block
+sizes 128, 256, and 512, 100 steps, and five repetitions: 90 timed runs.
+Quick mode uses 129 and 512, all three block sizes, and two repetitions.
+Each invocation creates a new timestamped directory under `results/` and saves
+exact commands, raw outputs, the Git revision/status, CMake cache, compiler and
+build metadata, GPU identity, Slurm allocation, and completion status.
+`timings.csv` contains every run; `averages.csv` contains arithmetic mean and
+sample standard deviation (denominator repetitions minus one) for upload,
+update-loop, download, host-input-to-host-result, and elapsed times.
 
 ## CPU performance measurements on Perlmutter
 

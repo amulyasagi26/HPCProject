@@ -24,7 +24,13 @@ check_grid() {
     printf 'PASS %-18s %s --show-grid\n' "${name}" "$*"
 }
 
-check_grid zero-steps 5 0
-check_grid open-terrain 5 6
-check_grid firebreak 5 6 --firebreak
-check_grid boundary-129 129 100
+for block_size in 128 256 512; do
+    check_grid "zero-steps-${block_size}" 5 0 --block-size "${block_size}"
+    check_grid "open-terrain-${block_size}" 5 6 --block-size "${block_size}"
+    check_grid "firebreak-${block_size}" 5 6 --firebreak --block-size "${block_size}"
+    check_grid "boundary-129-${block_size}" 129 100 --block-size "${block_size}"
+done
+
+# Backward-compatible default (256) check.
+check_grid zero-steps-default 5 0
+check_grid boundary-129-default 129 100
