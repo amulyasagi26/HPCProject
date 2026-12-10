@@ -177,6 +177,11 @@ cmake -S . -B build-mpi-cuda -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-mpi-cuda --target wildfire wildfire_cuda wildfire_mpi_cuda --verbose
 ```
 
+This split compiler configuration is the successful recorded build. An earlier
+wrapper-only attempt was unsuccessful because nvcc did not receive the MPI
+headers. That failed attempt is build-history context, not a validated
+alternative to the command above.
+
 The executable interface is `ROWS COLUMNS STEPS [--firebreak] [--show-grid]
 [--time] [--block-size 128|256|512] [--diagnostic]`. It decomposes horizontal
 rows evenly (earlier ranks receive an extra row), with one rank per GPU. The
@@ -265,6 +270,20 @@ explicit rank list may add 8 GPUs. Both use 500 steps and five repetitions.
 Quick mode is for local/MPI smoke checks only. MPI, CUDA, and GPU performance
 validation require execution on Perlmutter and cannot be claimed from
 shell/mock checks.
+
+### Recorded Perlmutter evidence and local limits
+
+The [experiment index](docs/EXPERIMENT_INDEX.md) links the archived analyses for
+runtime checks completed previously on Perlmutter. They include the 80 GB A100
+single-GPU sweep and profiles, the 40 GB A100 1/2/4- and 1/2/4/8-GPU MPI+CUDA
+correctness/scaling runs, and the four-GPU placement study. These are recorded
+experiment results, not tests rerun while integrating the documentation.
+
+A local Mac CPU build can check CPU behavior and documentation/script hygiene,
+but it cannot execute CUDA kernels, GPU profiling, Cray MPI, Slurm GPU mapping,
+or the Perlmutter multi-GPU launch commands. Those local limitations do not
+invalidate the linked Perlmutter records, and local checks must not be described
+as fresh CUDA/MPI runtime validation.
 
 ## CPU performance measurements on Perlmutter
 

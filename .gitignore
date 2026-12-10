@@ -17,6 +17,9 @@
 *.sqlite
 *.sqlite3
 
+# Temporary evidence handoff bundles are imported selectively into docs/.
+/Wildfire_Supplemental_Verified_Evidence/
+
 # Local JetBrains project settings
 /.idea/
 /*.iml
