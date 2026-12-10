@@ -85,14 +85,17 @@ and releases are checked for errors.
 With `--time`, the program reports the assigned GPU model, CUDA block and grid
 dimensions, and these host-clock intervals in seconds:
 
-- `upload_seconds`: the synchronous initial host-to-device copy.
+- `upload_seconds`: the initial host-to-device copy plus an error-checked
+  `cudaDeviceSynchronize` that confirms the upload completed before update-loop
+  timing begins.
 - `update_loop_seconds`: all kernel launches and swaps, ending only after
   `cudaDeviceSynchronize` confirms that the final update completed.
 - `download_seconds`: the synchronous final device-to-host copy.
 - `host_input_to_host_result_seconds`: the enclosing interval from the initial
   grid being ready in host memory through the final grid being back in host
-  memory. It includes the preceding three intervals but excludes device
-  allocation, initialization, result counting, and printing.
+  memory. It includes the upload completion wait and the preceding three
+  intervals but excludes device allocation, initialization, result counting,
+  and printing.
 
 `elapsed_seconds` repeats `update_loop_seconds` under the serial program's field
 name so CPU and GPU update-loop results can be consumed consistently.

@@ -233,6 +233,10 @@ int main(int argc, char* argv[]) {
                      "uploading the initial grid")) {
             return EXIT_FAILURE;
         }
+        if (!cuda_ok(cudaDeviceSynchronize(),
+                     "waiting for the initial grid upload")) {
+            return EXIT_FAILURE;
+        }
         const auto upload_stop = Clock::now();
 
         const auto update_start = Clock::now();
