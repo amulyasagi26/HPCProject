@@ -142,7 +142,11 @@ sizes 128, 256, and 512, 100 steps, and five repetitions: 90 timed runs.
 Quick mode uses 129 and 512, all three block sizes, and two repetitions.
 Each invocation creates a new timestamped directory under `results/` and saves
 exact commands, raw outputs, the Git revision/status, CMake cache, compiler and
-build metadata, GPU identity, Slurm allocation, and completion status.
+build metadata, GPU identity, Slurm allocation, original arguments, and
+completion status. The script requires both executables and successful complete-grid
+CUDA correctness validation before any timing run. Missing executables,
+validation failures, malformed timing values, incorrect reported block dimensions,
+and incomplete repetition sets mark the result failed while preserving raw logs.
 `timings.csv` contains every run; `averages.csv` contains arithmetic mean and
 sample standard deviation (denominator repetitions minus one) for upload,
 update-loop, download, host-input-to-host-result, and elapsed times.

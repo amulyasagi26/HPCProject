@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+original_invocation=("$0" "$@")
+
 usage() {
     printf '%s\n' \
         'Usage: benchmark_gpu.sh [--quick] [BUILD_DIRECTORY]' \
@@ -46,16 +48,26 @@ if ! mkdir -- "${results_directory}"; then
 fi
 printf 'results_directory=%s\n' "${results_directory}"
 
+completion_status=failed
+record_completion() {
+    printf 'completion_status=%s\ncompleted_at_utc=%s\n' \
+        "${completion_status}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        > "${results_directory}/completion.txt"
+}
+trap 'record_completion' EXIT
+
 cuda_executable="${build_directory}/wildfire_cuda"
 serial_executable="${build_directory}/wildfire"
-if [[ ! -x "${cuda_executable}" ]]; then
-    printf 'Error: expected executable: %s\n' "${cuda_executable}" >&2; exit 1
+if [[ ! -x "${serial_executable}" || ! -x "${cuda_executable}" ]]; then
+    printf 'Error: expected serial and CUDA executables: %s and %s\n' \
+        "${serial_executable}" "${cuda_executable}" >&2
+    exit 1
 fi
 
 {
     printf 'started_at_utc=%s\nsource_directory=%s\nbuild_directory=%s\nmode=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${source_directory}" "${build_directory}" "${mode}"
     printf 'grids=%s\nblock_sizes=%s\nsteps=%s\nrepetitions=%s\n' "${grid_sizes[*]}" "${block_sizes[*]}" "${steps}" "${repetitions}"
-    printf 'invocation='; printf '%q ' "$0" "$@"; printf '\n'
+    printf 'invocation='; printf '%q ' "${original_invocation[@]}"; printf '\n'
 } > "${results_directory}/metadata.txt"
 
 git -C "${source_directory}" rev-parse HEAD > "${results_directory}/source-revision.txt"
@@ -75,15 +87,17 @@ env | LC_ALL=C sort | sed -n '/^SLURM_/p' > "${results_directory}/allocation.txt
 
 correctness_directory="${results_directory}/correctness"
 mkdir -- "${correctness_directory}"
-if [[ -x "${serial_executable}" ]]; then
-    "${source_directory}/scripts/validate_cuda.sh" "${build_directory}" > "${correctness_directory}/validate.txt" 2>&1
+if ! "${source_directory}/scripts/validate_cuda.sh" "${build_directory}" \
+        > "${correctness_directory}/validate.txt" 2>&1; then
+    printf 'Error: CUDA correctness validation failed. Log: %s\n' \
+        "${correctness_directory}/validate.txt" >&2
+    exit 1
 fi
 
 raw_results="${results_directory}/raw-results.txt"
 timings_csv="${results_directory}/timings.csv"
 averages_csv="${results_directory}/averages.csv"
-printf 'size,block_size,repetition,upload_seconds,update_loop_seconds,download_seconds,host_input_to_host_result_seconds,elapsed_seconds,gpu_model,cuda_block_dimensions,cuda_grid_dimensions,raw_output
-' > "${timings_csv}"
+printf 'size,block_size,repetition,upload_seconds,update_loop_seconds,download_seconds,host_input_to_host_result_seconds,elapsed_seconds,gpu_model,cuda_block_dimensions,cuda_grid_dimensions,raw_output\n' > "${timings_csv}"
 {
     printf 'source_revision=%s\nmode=%s grid_sizes=%s block_sizes=%s steps=%s repetitions=%s\n' "$(git -C "${source_directory}" rev-parse HEAD)" "${mode}" "${grid_sizes[*]}" "${block_sizes[*]}" "${steps}" "${repetitions}"
 } > "${raw_results}"
@@ -95,9 +109,6 @@ awk_mean_sd() {
            if(n<2){printf "%.17g,0\n",m;exit} s=0;for(i=1;i<=n;i++)s+=(x[i]-m)*(x[i]-m);
            printf "%.17g,%.17g\n",m,sqrt(s/(n-1))}' "${timings_csv}"
 }
-
-completion_status=completed
-trap 'completion_status=failed; printf "completion_status=%s\ncompleted_at_utc=%s\n" "${completion_status}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${results_directory}/completion.txt"' EXIT
 
 run_number=0
 for size in "${grid_sizes[@]}"; do
@@ -128,10 +139,42 @@ for size in "${grid_sizes[@]}"; do
       download=$(sed -n 's/^download_seconds=//p' "${raw}")
       host=$(sed -n 's/^host_input_to_host_result_seconds=//p' "${raw}")
       elapsed=$(sed -n 's/^elapsed_seconds=//p' "${raw}")
+
+      if [[ "${cuda_block}" != "${block_size}x1x1" ]]; then
+          printf 'Error: run reported block dimensions %s; expected %sx1x1. Raw: %s\n' \
+              "${cuda_block:-missing}" "${block_size}" "${raw}" >&2
+          exit 1
+      fi
+      for timing_name in upload update download host elapsed; do
+          case "${timing_name}" in
+              upload) timing_value=${upload} ;;
+              update) timing_value=${update} ;;
+              download) timing_value=${download} ;;
+              host) timing_value=${host} ;;
+              elapsed) timing_value=${elapsed} ;;
+          esac
+          if [[ ! "${timing_value}" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]]; then
+              printf 'Error: missing or malformed %s_seconds in %s\n' \
+                  "${timing_name}" "${raw}" >&2
+              exit 1
+          fi
+      done
       printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
           "$size" "$block_size" "$repetition" "$upload" "$update" "$download" "$host" "$elapsed" \
           "${gpu_model:-unknown}" "$cuda_block" "$cuda_grid" "$(basename "$raw")" >> "${timings_csv}"
     done
+  done
+done
+
+for size in "${grid_sizes[@]}"; do
+  for block_size in "${block_sizes[@]}"; do
+    actual_repetitions=$(awk -F, -v size="$size" -v block="$block_size" \
+        '$1==size && $2==block {n++} END{print n+0}' "${timings_csv}")
+    if (( actual_repetitions != repetitions )); then
+        printf 'Error: configuration size=%s block=%s has %d repetitions; expected %d. Raw logs: %s\n' \
+            "$size" "$block_size" "$actual_repetitions" "$repetitions" "${results_directory}" >&2
+        exit 1
+    fi
   done
 done
 
@@ -146,6 +189,7 @@ for size in "${grid_sizes[@]}"; do
 done
 
 completion_status=completed
+record_completion
 trap - EXIT
-printf 'completion_status=%s\ncompleted_at_utc=%s\ntimed_runs=%s\n' "${completion_status}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$run_number" > "${results_directory}/completion.txt"
+printf 'timed_runs=%s\n' "$run_number" >> "${results_directory}/completion.txt"
 printf 'completion_status=completed timed_runs=%d\n' "$run_number"
