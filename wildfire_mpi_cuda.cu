@@ -9,6 +9,8 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +44,15 @@ __global__ void advance_strip(const Cell* current, Cell* next,
             (column + 1 < global_columns && current[device_index + 1] == Cell::Burning);
         if (burning_neighbor) next[device_index] = Cell::Burning;
     }
+}
+
+bool parse_local_id(const char* text, int& value) {
+    if (!text || !text[0]) return false;
+    char* end=nullptr;
+    long parsed=std::strtol(text,&end,10);
+    if (end==text || *end!='\0' || parsed<0 || parsed>std::numeric_limits<int>::max()) return false;
+    value=static_cast<int>(parsed);
+    return true;
 }
 
 bool parse(std::string_view text, std::size_t& value) {
@@ -128,45 +139,62 @@ int main(int argc, char** argv) {
     const char* visible=getenv("CUDA_VISIBLE_DEVICES");
     char hostname[256]={}; gethostname(hostname,sizeof(hostname));
 
+    int slurm_local_id=-1;
     int local_rank=-1;
-    if (const char* s=getenv("SLURM_LOCALID")) local_rank=std::atoi(s);
-    else {
-        // Portable fallback: each process inspects its own hostname peers and assigns node-local ordinal.
-        int hostname_len=static_cast<int>(std::strlen(hostname));
-        std::vector<char> all_names(static_cast<std::size_t>(ranks)*MPI_MAX_PROCESSOR_NAME);
-        MPI_Allgather(hostname, MPI_MAX_PROCESSOR_NAME, MPI_CHAR, all_names.data(), MPI_MAX_PROCESSOR_NAME, MPI_CHAR, MPI_COMM_WORLD);
-        for(int r=0;r<ranks;++r) if(std::strncmp(all_names.data()+static_cast<std::size_t>(r)*MPI_MAX_PROCESSOR_NAME,hostname,MPI_MAX_PROCESSOR_NAME)==0 && r<rank) ++local_rank;
-        local_rank++;
+    if (const char* s=getenv("SLURM_LOCALID")) {
+        if (!parse_local_id(s, slurm_local_id)) {
+            std::cerr << "Error: invalid SLURM_LOCALID='" << s << "' on rank " << rank << "\n";
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE); return EXIT_FAILURE;
+        }
+        if (cuda_device_count == 1) {
+            local_rank = 0;
+        } else {
+            local_rank = slurm_local_id;
+        }
+    } else {
+        std::vector<char> all_names(static_cast<std::size_t>(ranks)*MPI_MAX_PROCESSOR_NAME, '\0');
+        if (MPI_Allgather(hostname, MPI_MAX_PROCESSOR_NAME, MPI_CHAR,
+                          all_names.data(), MPI_MAX_PROCESSOR_NAME, MPI_CHAR,
+                          MPI_COMM_WORLD) != MPI_SUCCESS) {
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE); return EXIT_FAILURE;
+        }
+        for (int r=0; r<ranks; ++r) {
+            const char* peer=all_names.data()+static_cast<std::size_t>(r)*MPI_MAX_PROCESSOR_NAME;
+            if (std::strncmp(peer,hostname,MPI_MAX_PROCESSOR_NAME)==0 && r<rank) ++local_rank;
+        }
+        ++local_rank;
     }
-    if(local_rank<0 || local_rank>=cuda_device_count) { std::cerr << "Error: rank "<<rank<<" lacks a CUDA device mapping (local rank "<<local_rank<<").\n"; MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE; }
+    if(local_rank<0 || local_rank>=cuda_device_count) { std::cerr << "Error: rank "<<rank<<" lacks a CUDA device mapping (local rank "<<local_rank<<", visible/available count "<<cuda_device_count<<").\n"; MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE; }
     if(!cuda_ok(cudaSetDevice(local_rank),"setting CUDA device") ) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
 
     cudaDeviceProp prop{};
     int device=0;
     if(!cuda_ok(cudaGetDevice(&device),"getting CUDA device") || !cuda_ok(cudaGetDeviceProperties(&prop,device),"querying CUDA device") || block_size>static_cast<unsigned>(prop.maxThreadsPerBlock)) { std::cerr<<"Error: unsupported block size or CUDA device query failed.\n";MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE; }
-    char uuid[64]={"unavailable"};
-#if CUDART_VERSION >= 11000
-    cudaUUID_t cuda_uuid{};
-    if(cudaDeviceGetUuid(&cuda_uuid,device)==cudaSuccess) {
-        std::snprintf(uuid,sizeof(uuid),
-            "%02x%02x%02x%02x-%02x%02x%02x%02x-%02x%02x%02x%02x-%02x%02x%02x%02x",
-            static_cast<unsigned>(cuda_uuid.bytes[0]),static_cast<unsigned>(cuda_uuid.bytes[1]),
-            static_cast<unsigned>(cuda_uuid.bytes[2]),static_cast<unsigned>(cuda_uuid.bytes[3]),
-            static_cast<unsigned>(cuda_uuid.bytes[4]),static_cast<unsigned>(cuda_uuid.bytes[5]),
-            static_cast<unsigned>(cuda_uuid.bytes[6]),static_cast<unsigned>(cuda_uuid.bytes[7]),
-            static_cast<unsigned>(cuda_uuid.bytes[8]),static_cast<unsigned>(cuda_uuid.bytes[9]),
-            static_cast<unsigned>(cuda_uuid.bytes[10]),static_cast<unsigned>(cuda_uuid.bytes[11]),
-            static_cast<unsigned>(cuda_uuid.bytes[12]),static_cast<unsigned>(cuda_uuid.bytes[13]),
-            static_cast<unsigned>(cuda_uuid.bytes[14]),static_cast<unsigned>(cuda_uuid.bytes[15]));
+    std::ostringstream uuid_stream;
+    uuid_stream << std::hex << std::setfill('0');
+    for (int byte=0; byte<16; ++byte) {
+        if (byte==4 || byte==6 || byte==8 || byte==10) uuid_stream << '-';
+        uuid_stream << std::setw(2)
+                    << static_cast<unsigned>(static_cast<unsigned char>(prop.uuid.bytes[byte]));
     }
-#endif
+    const std::string uuid=uuid_stream.str();
 
-    std::cout<<"mapping hostname="<<hostname<<" rank="<<rank<<" local_rank="<<local_rank<<" gpu_uuid="<<uuid<<" local_rows="<<local_rows<<" global_row_offset="<<row_offset<<" cuda_visible_devices="<<(visible?visible:"unset")<<"\n";
+    std::cout<<"mapping hostname="<<hostname<<" rank="<<rank<<" slurm_local_id="<<slurm_local_id<<" local_rank="<<local_rank<<" cuda_device_index="<<device<<" gpu_uuid="<<uuid<<" local_rows="<<local_rows<<" global_row_offset="<<row_offset<<" cuda_visible_devices="<<(visible?visible:"unset")<<"\n";
 
-    if(rows>std::numeric_limits<std::size_t>::max()/columns || local_rows>std::numeric_limits<std::size_t>::max()/columns) {std::cerr<<"Error: grid dimensions overflow.\n";MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
+    if(rows>std::numeric_limits<std::size_t>::max()/columns ||
+       local_rows>std::numeric_limits<std::size_t>::max()/columns) {std::cerr<<"Error: grid dimensions overflow.\n";MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
     const std::size_t local_data_rows=local_rows+2;
+    if (local_data_rows > std::numeric_limits<std::size_t>::max()/columns) {
+        std::cerr << "Error: local device grid dimensions overflow.\n";
+        MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+    }
     const std::size_t local_cells=local_rows*columns;
     const std::size_t device_cells=local_data_rows*columns;
+    if (device_cells > std::numeric_limits<std::size_t>::max()/sizeof(Cell) ||
+        local_cells > std::numeric_limits<std::size_t>::max()/sizeof(Cell)) {
+        std::cerr << "Error: grid byte allocation exceeds size_t range.\n";
+        MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+    }
 
     Cell* d_current=nullptr; Cell* d_next=nullptr;
     if(!cuda_ok(cudaMalloc(&d_current,device_cells*sizeof(Cell)),"allocating current grid")||!cuda_ok(cudaMalloc(&d_next,device_cells*sizeof(Cell)),"allocating next grid")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
@@ -184,9 +212,10 @@ int main(int argc, char** argv) {
     double initialization=std::chrono::duration<double>(Clock::now()-init_start).count();
 
     double compute_seconds=0, staging_seconds=0, exchange_seconds=0;
+    std::vector<Cell> received_top(columns), received_bottom(columns);
+    if (MPI_Barrier(MPI_COMM_WORLD) != MPI_SUCCESS) { MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE); return EXIT_FAILURE; }
     const auto distributed_start=Clock::now();
     for(std::size_t step=0;step<steps;++step) {
-        const auto exchange_start=Clock::now();
         const auto stage_start=Clock::now();
         if(rank>0) {
             if(!cuda_ok(cudaMemcpy(halo_top.data(),d_current+columns,columns*sizeof(Cell),cudaMemcpyDeviceToHost),"copying top boundary") ) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
@@ -194,27 +223,40 @@ int main(int argc, char** argv) {
         if(rank+1<ranks) {
             if(!cuda_ok(cudaMemcpy(halo_bottom.data(),d_current+(local_rows)*columns,columns*sizeof(Cell),cudaMemcpyDeviceToHost),"copying bottom boundary") ) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         }
-        if(!cuda_ok(cudaDeviceSynchronize(),"synchronizing halo staging")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
+        if(diagnostic && !cuda_ok(cudaDeviceSynchronize(),"synchronizing diagnostic halo staging")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         staging_seconds+=std::chrono::duration<double>(Clock::now()-stage_start).count();
 
-        std::vector<Cell> received_top(columns), received_bottom(columns);
+        if (columns > static_cast<std::size_t>(std::numeric_limits<int>::max())/sizeof(Cell)) {
+            std::cerr << "Error: halo row exceeds MPI byte-count limit.\n";
+            MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+        }
         const int boundary_bytes=static_cast<int>(columns*sizeof(Cell));
+        const auto mpi_start=Clock::now();
         if(rank>0) {
-            if(MPI_Sendrecv(halo_top.data(),boundary_bytes,MPI_BYTE,rank-1,static_cast<int>(step),
-                            received_top.data(),boundary_bytes,MPI_BYTE,rank-1,static_cast<int>(step),
+            if(MPI_Sendrecv(halo_top.data(),boundary_bytes,MPI_BYTE,rank-1,0,
+                            received_top.data(),boundary_bytes,MPI_BYTE,rank-1,0,
                             MPI_COMM_WORLD,MPI_STATUS_IGNORE)!=MPI_SUCCESS) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         }
         if(rank+1<ranks) {
-            if(MPI_Sendrecv(halo_bottom.data(),boundary_bytes,MPI_BYTE,rank+1,static_cast<int>(step),
-                            received_bottom.data(),boundary_bytes,MPI_BYTE,rank+1,static_cast<int>(step),
+            if(MPI_Sendrecv(halo_bottom.data(),boundary_bytes,MPI_BYTE,rank+1,0,
+                            received_bottom.data(),boundary_bytes,MPI_BYTE,rank+1,0,
                             MPI_COMM_WORLD,MPI_STATUS_IGNORE)!=MPI_SUCCESS) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         }
-            if(rank>0 && !cuda_ok(cudaMemcpy(d_current,received_top.data(),columns*sizeof(Cell),cudaMemcpyHostToDevice),"uploading top halo")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
+        exchange_seconds+=std::chrono::duration<double>(Clock::now()-mpi_start).count();
+
+        if(rank>0 && !cuda_ok(cudaMemcpy(d_current,received_top.data(),columns*sizeof(Cell),cudaMemcpyHostToDevice),"uploading top halo")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         if(rank+1<ranks && !cuda_ok(cudaMemcpy(d_current+(local_rows+1)*columns,received_bottom.data(),columns*sizeof(Cell),cudaMemcpyHostToDevice),"uploading bottom halo")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
-        exchange_seconds+=std::chrono::duration<double>(Clock::now()-exchange_start).count();
 
         const auto compute_start=Clock::now();
+        if (local_cells > std::numeric_limits<std::size_t>::max()-block_size+1) {
+            std::cerr << "Error: CUDA block count arithmetic overflow.\n";
+            MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+        }
         const std::size_t blocks=(local_cells+block_size-1)/block_size;
+        if (blocks > static_cast<std::size_t>(prop.maxGridSize[0])) {
+            std::cerr << "Error: local grid requires more CUDA blocks than the device supports.\n";
+            MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+        }
         advance_strip<<<static_cast<unsigned>(blocks),block_size>>>(d_current,d_next,local_rows,columns,row_offset,rows);
         if(!cuda_ok(cudaGetLastError(),"launching update kernel")||!cuda_ok(cudaDeviceSynchronize(),"waiting for update kernel")){MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
         std::swap(d_current,d_next); compute_seconds+=std::chrono::duration<double>(Clock::now()-compute_start).count();
@@ -229,9 +271,22 @@ int main(int argc, char** argv) {
     std::vector<int> counts(static_cast<std::size_t>(ranks),0), offsets(static_cast<std::size_t>(ranks),0);
     if(local_cells*sizeof(Cell)>static_cast<std::size_t>(std::numeric_limits<int>::max())) {std::cerr<<"Error: local grid exceeds MPI byte-count limit.\n";MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
     int local_bytes=static_cast<int>(local_cells*sizeof(Cell));
-    MPI_Gather(&local_bytes,1,MPI_INT,counts.data(),1,MPI_INT,0,MPI_COMM_WORLD);
-    if(rank==0){gathered.resize(rows*columns);int off=0;for(int r=0;r<ranks;++r){offsets[static_cast<std::size_t>(r)]=off;off+=counts[static_cast<std::size_t>(r)];}}
-    MPI_Gatherv(host_result.data(),local_bytes,MPI_BYTE,gathered.data(),counts.data(),offsets.data(),MPI_BYTE,0,MPI_COMM_WORLD);
+    if (MPI_Gather(&local_bytes,1,MPI_INT,counts.data(),1,MPI_INT,0,MPI_COMM_WORLD)!=MPI_SUCCESS) {
+        MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+    }
+    if(rank==0){
+        if (rows>std::numeric_limits<std::size_t>::max()/columns) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
+        gathered.resize(rows*columns);
+        int off=0;
+        for(int r=0;r<ranks;++r){
+            if(off>std::numeric_limits<int>::max()-counts[static_cast<std::size_t>(r)]) {MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE);return EXIT_FAILURE;}
+            offsets[static_cast<std::size_t>(r)]=off;
+            off+=counts[static_cast<std::size_t>(r)];
+        }
+    }
+    if (MPI_Gatherv(host_result.data(),local_bytes,MPI_BYTE,gathered.data(),counts.data(),offsets.data(),MPI_BYTE,0,MPI_COMM_WORLD)!=MPI_SUCCESS) {
+        MPI_Abort(MPI_COMM_WORLD,EXIT_FAILURE); return EXIT_FAILURE;
+    }
 
     std::uint64_t boundary_sends = 0;
     if (rank > 0) boundary_sends += static_cast<std::uint64_t>(steps);

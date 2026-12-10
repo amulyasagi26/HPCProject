@@ -168,9 +168,11 @@ The executable interface is `ROWS COLUMNS STEPS [--firebreak] [--show-grid]
 [--time] [--block-size 128|256|512] [--diagnostic]`. It decomposes horizontal
 rows evenly (earlier ranks receive an extra row), with one rank per GPU. The
 mapping uses `SLURM_LOCALID` when available and otherwise a hostname-local
-fallback; `CUDA_VISIBLE_DEVICES` is respected through the local CUDA device
-index. It records hostname, rank, local rank, GPU UUID, local rows, and global
-row offset.
+fallback. If a task exposes only CUDA device 0, the executable maps that task to
+visible device 0 rather than incorrectly rejecting Slurm-local GPU IDs such as
+1--3. The GPU UUID comes from `cudaDeviceProp.uuid` after `cudaSetDevice`.
+Output records hostname, rank, Slurm local ID, visible CUDA index, GPU UUID,
+local rows, and global row offset.
 
 Every rank keeps two device grids with top/bottom halo rows. Each step copies
 only the first and last local device rows to reusable host buffers, exchanges
@@ -178,8 +180,9 @@ those boundary rows with `MPI_Sendrecv`, uploads received halos, launches a
 CUDA kernel over local rows, and swaps device grids. This is a synchronous
 communication baseline; computation and halo exchange are not overlapped.
 
-With `--time`, the root prints synchronized distributed update-loop wall time,
-per-rank maximum compute, halo staging, MPI exchange and final transfer values,
+With `--time`, all ranks perform one start barrier, then the root prints the
+maximum synchronized update-loop wall time together with per-rank maximum
+compute, halo staging, MPI-only exchange and final transfer values,
 initialization, and elapsed update time. `--diagnostic` additionally reports
 rank mappings, final per-rank counts, and communication bytes. Initialization
 and final download are separate from the distributed update loop.

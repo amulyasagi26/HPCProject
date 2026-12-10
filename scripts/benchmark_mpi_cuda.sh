@@ -28,17 +28,24 @@ build_directory=${positionals[0]:-"${source_directory}/build-mpi-cuda"}
 mpi_cuda_executable="${build_directory}/wildfire_mpi_cuda"
 serial_executable="${build_directory}/wildfire"
 single_gpu_executable="${build_directory}/wildfire_cuda"
+
+[[ "${ranks_requested}" != ,* && "${ranks_requested}" != *, && "${ranks_requested}" != *,,* ]] || { printf 'Error: malformed --ranks list: %s\n' "${ranks_requested}" >&2; exit 2; }
+IFS=',' read -r -a rank_counts <<< "${ranks_requested}"
+seen_ranks=' '
+for rank_count in "${rank_counts[@]}"; do
+  case "${rank_count}" in 1|2|4|8) ;; *) printf 'Error: unsupported rank count %s; expected 1, 2, 4, or 8.\n' "${rank_count}" >&2; exit 2 ;; esac
+  if [[ "${seen_ranks}" == *" ${rank_count} "* ]]; then
+    printf 'Error: duplicate rank count %s.\n' "${rank_count}" >&2; exit 2
+  fi
+  seen_ranks="${seen_ranks}${rank_count} "
+done
+
 if [[ ! -x "${mpi_cuda_executable}" ]]; then
   printf 'Error: missing MPI+CUDA executable: %s\n' "${mpi_cuda_executable}" >&2; exit 1
 fi
 if [[ ! -x "${serial_executable}" || ! -x "${single_gpu_executable}" ]]; then
   printf 'Error: benchmark requires serial and existing single-GPU executables.\n' >&2; exit 1
 fi
-
-IFS=',' read -r -a ranks <<< "${ranks_requested}"
-for ranks in "${ranks[@]}"; do
-  [[ "${ranks}" =~ ^[1-9][0-9]*$ ]] || { printf 'Error: invalid rank list.\n' >&2; exit 2; }
-done
 
 repetitions=5
 steps=500
@@ -80,7 +87,9 @@ run_mpi() {
   if [[ -n "${SLURM_JOB_ID:-}" ]] && command -v srun >/dev/null 2>&1; then
     local nodes=1
     if (( ranks > 4 )); then nodes=2; fi
-    srun --nodes="${nodes}" --ntasks="${ranks}" --gpus-per-task=1 --cpu-bind=cores "$@"
+    local ntasks_per_node="${ranks}"
+    if (( nodes == 2)); then ntasks_per_node=4; fi
+    srun --nodes="${nodes}" --ntasks="${ranks}" --ntasks-per-node="${ntasks_per_node}" --gpus-per-task=1 --cpu-bind=cores "$@"
   elif command -v mpirun >/dev/null 2>&1; then
     mpirun -np "${ranks}" "$@"
   else
@@ -116,10 +125,14 @@ run_configuration() {
   for repetition in $(seq 1 "${repetitions}"); do
     local raw="${results_directory}/raw-${scaling}-${size}-r${ranks}-rep${repetition}.txt"
     local command=("${mpi_cuda_executable}" "$size" "$columns" "$steps" --time --diagnostic)
-    {
+    if ! {
       printf 'command='; printf '%q ' "${command[@]}"; printf '\n'
       run_mpi "$ranks" "${command[@]}"
-    } > "${raw}" 2>&1
+    } > "${raw}" 2>&1; then
+      printf 'Error: MPI+CUDA run failed for scaling=%s size=%s ranks=%s repetition=%s. Raw: %s\n' \
+        "$scaling" "$size" "$ranks" "$repetition" "$raw" >&2
+      exit 1
+    fi
     if [[ ! -s "${raw}" ]]; then printf 'Error: empty raw output: %s\n' "${raw}" >&2; exit 1; fi
     {
       printf 'scaling=%s size=%s ranks=%s repetition=%s\n' "${scaling}" "$size" "$ranks" "$repetition"
@@ -161,27 +174,43 @@ for size in "${strong_sizes[@]}"; do
 done
 
 for size in "${strong_sizes[@]}"; do
-  for ranks in "${ranks[@]}"; do
-    run_configuration strong "$size" "$ranks" "$size"
+  for rank_count in "${rank_counts[@]}"; do
+    run_configuration strong "$size" "$rank_count" "$size"
   done
 done
 
-for ranks in "${ranks[@]}"; do
+for rank_count in "${rank_counts[@]}"; do
   for local_rows in "${weak_local_rows[@]}"; do
-    if [[ "${quick}" == true ]]; then rows=$((local_rows*ranks)); cols=128; else rows=$((4096*ranks)); cols=16384; fi
-    run_configuration weak "$rows" "$ranks" "$cols"
+    if [[ "${quick}" == true ]]; then rows=$((local_rows*rank_count)); cols=128; else rows=$((4096*rank_count)); cols=16384; fi
+    run_configuration weak "$rows" "$rank_count" "$cols"
   done
 done
 
-python3 - "${timings_csv}" "${averages_csv}" "${repetitions}" <<'PY'
+python3 - "${timings_csv}" "${averages_csv}" "${repetitions}" "${quick}" "${ranks_requested}" <<'PY'
 import csv, statistics, sys
 source, target, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+quick, ranks_text = sys.argv[4] == 'true', sys.argv[5]
+rank_counts = [int(value) for value in ranks_text.split(',')]
+strong_sizes = [129,256] if quick else [8192,16384,32768]
+expected_keys = set()
+for size in strong_sizes:
+    for ranks in rank_counts:
+        expected_keys.add(('strong', str(size), str(ranks)))
+for ranks in rank_counts:
+    if quick:
+        for local_rows in (129,256):
+            expected_keys.add(('weak', str(local_rows*ranks), str(ranks)))
+    else:
+        expected_keys.add(('weak', str(4096*ranks), str(ranks)))
 with open(source, newline='') as f:
     rows = list(csv.DictReader(f))
 configs = {}
 for row in rows:
     key = (row['scaling'], row['size'], row['ranks'])
     configs.setdefault(key, []).append(row)
+missing_keys = expected_keys - set(configs)
+if missing_keys:
+    raise SystemExit(f'missing expected benchmark configurations: {sorted(missing_keys)}')
 fields = ['distributed_update_loop_seconds','compute_max_seconds','halo_staging_max_seconds','mpi_exchange_max_seconds','initialization_seconds','final_result_transfer_max_seconds']
 with open(target, 'w', newline='') as f:
     writer = csv.writer(f)

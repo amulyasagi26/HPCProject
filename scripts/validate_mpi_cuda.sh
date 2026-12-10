@@ -28,7 +28,9 @@ run_mpi_cuda() {
     if [[ "${mpiexec}" == srun ]]; then
         local nodes=1
         if (( ranks > 4)); then nodes=2; fi
-        srun --nodes="${nodes}" --ntasks="${ranks}" --gpus-per-task=1 --cpu-bind=cores \
+        local ntasks_per_node="${ranks}"
+        if (( nodes == 2)); then ntasks_per_node=4; fi
+        srun --nodes="${nodes}" --ntasks="${ranks}" --ntasks-per-node="${ntasks_per_node}" --gpus-per-task=1 --cpu-bind=cores \
             "$mpi_cuda_executable" "$@"
     else
         mpirun -np "${ranks}" "$mpi_cuda_executable" "$@"
@@ -43,10 +45,20 @@ for ranks in 1 2 4; do
     mpi_output="${temporary_directory}/square-${ranks}-${size}-${steps}-mpi.txt"
     "${serial_executable}" "$size" "$steps" --show-grid > "${serial_output}"
     run_mpi_cuda "$ranks" "$size" "$size" "$steps" --show-grid > "${mpi_output}"
-    diff -u <(grep -E '^(size=|[^=[:space:]].*)' "${serial_output}" | tail -n "$((size + 1))") \
-            <(tail -n "$((size + 1))" "${mpi_output}")
+    diff -u <(tail -n "${size}" "${serial_output}") \
+            <(tail -n "${size}" "${mpi_output}")
     printf 'PASS square ranks=%d size=%dx%d steps=%d\n' "$ranks" "$size" "$size" "$steps"
   done
+done
+
+for spec in '16 0' '16 1' '16 6'; do
+  read -r size steps <<< "${spec}"
+  serial_output="${temporary_directory}/square-8-${size}-${steps}-serial.txt"
+  mpi_output="${temporary_directory}/square-8-${size}-${steps}-mpi.txt"
+  "${serial_executable}" "$size" "$steps" --show-grid > "${serial_output}"
+  run_mpi_cuda 8 "$size" "$size" "$steps" --show-grid > "${mpi_output}"
+  diff -u <(tail -n "${size}" "${serial_output}") <(tail -n "${size}" "${mpi_output}")
+  printf 'PASS square ranks=8 size=%dx%d steps=%d\n' "$size" "$size" "$steps"
 done
 
 reference_check() {
@@ -71,7 +83,7 @@ for _ in range(steps):
                     nxt[r][c] = 'F'
     grid = nxt
 lines = open(path).read().splitlines()
-actual = [line for line in lines if len(line)==columns and set(line) <= set('.Fx#')][-rows:]
+actual = lines[-rows:]
 if len(actual) != rows:
     raise SystemExit('missing complete rectangular grid')
 expected = [''.join(row) for row in grid]
@@ -94,4 +106,18 @@ for ranks in 1 2 4; do
     reference_check 7 5 "$steps" "$mpi_output" yes
     printf 'PASS firebreak ranks=%d size=7x5 steps=%d independent-reference\n' "$ranks" "$steps"
   done
+done
+
+for spec in '16 5 0' '16 5 1' '16 5 6'; do
+  read -r rows columns steps <<< "${spec}"
+  mpi_output="${temporary_directory}/rect-8-${rows}x${columns}-${steps}.txt"
+  run_mpi_cuda 8 "$rows" "$columns" "$steps" --show-grid > "${mpi_output}"
+  reference_check "$rows" "$columns" "$steps" "$mpi_output" no
+  printf 'PASS rectangular ranks=8 size=%dx%d steps=%d independent-reference\n' "$rows" "$columns" "$steps"
+done
+for steps in 0 1 6; do
+  mpi_output="${temporary_directory}/firebreak-8-${steps}.txt"
+  run_mpi_cuda 8 16 5 "$steps" --firebreak --show-grid > "${mpi_output}"
+  reference_check 16 5 "$steps" "$mpi_output" yes
+  printf 'PASS firebreak ranks=8 size=16x5 steps=%d independent-reference\n' "$steps"
 done
